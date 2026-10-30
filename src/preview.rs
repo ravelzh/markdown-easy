@@ -18,6 +18,9 @@ use crate::theme;
 /// Ab dieser Größe wird die Live-Vorschau abgeschaltet (Parsing wäre teurer als der Nutzen).
 pub const PREVIEW_LIMIT_CHARS: usize = 1_500_000;
 
+/// Maximale Textbreite der Vorschau in Pixeln (≈ 47 Zeichen bei 16 px).
+const CONTENT_WIDTH: i32 = 760;
+
 const BOLD: u8 = 1;
 const ITALIC: u8 = 2;
 const STRIKE: u8 = 4;
@@ -37,6 +40,8 @@ pub enum Block {
     Code,
     Item,
     Rule,
+    TableHead,
+    TableRow,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -53,6 +58,13 @@ pub struct Line {
     pub text: String,
     pub block: Block,
     pub runs: Vec<Run>,
+    /// Listen- bzw. Zitat-Ebene (für Einzüge).
+    pub level: u8,
+}
+
+struct Cell {
+    text: String,
+    runs: Vec<Run>,
 }
 
 // ---------------------------------------------------------------- Rendering
@@ -77,7 +89,14 @@ struct Renderer {
     strike: u32,
     link: u32,
     head_row: bool,
-    cell: usize,
+    list_level: usize,
+    cur_level: u8,
+    in_table: bool,
+    table_rows: Vec<(bool, Vec<Cell>)>,
+    row: Vec<Cell>,
+    cell_text: String,
+    cell_runs: Vec<Run>,
+    cell_len: usize,
 }
 
 impl Renderer {
@@ -97,7 +116,14 @@ impl Renderer {
             strike: 0,
             link: 0,
             head_row: false,
-            cell: 0,
+            list_level: 0,
+            cur_level: 0,
+            in_table: false,
+            table_rows: Vec::new(),
+            row: Vec::new(),
+            cell_text: String::new(),
+            cell_runs: Vec::new(),
+            cell_len: 0,
         }
     }
 
@@ -120,6 +146,29 @@ impl Renderer {
 
     fn text(&mut self, text: &str, extra: u8) {
         let flags = self.flags() | extra;
+        if self.in_table {
+            for ch in text.chars() {
+                if ch == '\n' {
+                    continue;
+                }
+                self.cell_text.push(ch);
+                let start = self.cell_len;
+                self.cell_len += 1;
+                if flags != 0 {
+                    match self.cell_runs.last_mut() {
+                        Some(last) if last.flags == flags && last.end == start => {
+                            last.end = start + 1;
+                        }
+                        _ => self.cell_runs.push(Run {
+                            start,
+                            end: start + 1,
+                            flags,
+                        }),
+                    }
+                }
+            }
+            return;
+        }
         for ch in text.chars() {
             if ch == '\n' {
                 self.end_line();
@@ -148,7 +197,8 @@ impl Renderer {
         }
 
         let mut text = String::new();
-        for _ in 0..self.quote {
+        if self.quote > 0 {
+            // Feiner Balken als Ersatz für den Rahmen, den CSS setzen könnte.
             text.push_str("│ ");
         }
         if let Some(marker) = self.marker.take() {
@@ -165,26 +215,78 @@ impl Renderer {
         }
         text.push_str(&self.cur);
 
+        self.push_line(text, self.block, runs, self.cur_level);
+    }
+
+    fn push_line(&mut self, text: String, block: Block, runs: Vec<Run>, level: u8) {
         let start = self.total;
         self.total = start + text.chars().count() + 1;
         self.lines.push(Line {
             start,
             text,
-            block: self.block,
+            block,
             runs,
+            level,
         });
         self.cur.clear();
         self.cur_len = 0;
     }
 
+    /// Tabellenzeilen mit ausgerichteten Spalten ausgeben (Monospace ⇒ Zeichenbreite).
+    fn emit_table(&mut self, rows: Vec<(bool, Vec<Cell>)>) {
+        if rows.is_empty() {
+            return;
+        }
+        let columns = rows.iter().map(|(_, cells)| cells.len()).max().unwrap_or(0);
+        let mut widths = vec![0usize; columns];
+        for (_, cells) in &rows {
+            for (index, cell) in cells.iter().enumerate() {
+                widths[index] = widths[index].max(cell.text.chars().count());
+            }
+        }
+
+        for (header, cells) in rows {
+            let mut text = String::new();
+            let mut runs = Vec::new();
+            for (index, cell) in cells.iter().enumerate() {
+                if index > 0 {
+                    text.push_str(" │ ");
+                }
+                let offset = text.chars().count();
+                for run in &cell.runs {
+                    runs.push(Run {
+                        start: run.start + offset,
+                        end: run.end + offset,
+                        flags: run.flags,
+                    });
+                }
+                text.push_str(&cell.text);
+                if index + 1 < cells.len() {
+                    let pad = widths[index].saturating_sub(cell.text.chars().count());
+                    for _ in 0..pad {
+                        text.push(' ');
+                    }
+                }
+            }
+            let block = if header {
+                Block::TableHead
+            } else {
+                Block::TableRow
+            };
+            self.push_line(text, block, runs, 0);
+        }
+    }
+
     fn start(&mut self, tag: Tag<'_>) {
         match tag {
             Tag::Paragraph => {
-                self.block = if self.quote > 0 {
-                    Block::Quote
+                if self.quote > 0 {
+                    self.block = Block::Quote;
+                    self.cur_level = (self.quote - 1).min(2) as u8;
                 } else {
-                    Block::Para
-                };
+                    self.block = Block::Para;
+                    self.cur_level = 0;
+                }
             }
             Tag::Heading { level, .. } => {
                 self.block = match level {
@@ -200,24 +302,33 @@ impl Renderer {
             Tag::CodeBlock(_) => {
                 self.end_line();
                 self.block = Block::Code;
+                self.cur_level = 0;
             }
-            Tag::List(start) => self.lists.push(ListCtx {
-                ordered: start.is_some(),
-                next: start.unwrap_or(1),
-            }),
+            Tag::List(start) => {
+                self.lists.push(ListCtx {
+                    ordered: start.is_some(),
+                    next: start.unwrap_or(1),
+                });
+                self.list_level = self.lists.len();
+            }
             Tag::Item => {
                 self.end_line();
                 self.block = Block::Item;
+                self.cur_level = (self.list_level.saturating_sub(1)).min(3) as u8;
                 if let Some(list) = self.lists.last_mut() {
                     self.marker = Some(if list.ordered {
                         let marker = format!("{}. ", list.next);
                         list.next += 1;
                         marker
                     } else {
-                        "• ".to_string()
+                        match self.list_level {
+                            0 | 1 => "•  ".to_string(),
+                            2 => "◦  ".to_string(),
+                            _ => "▪  ".to_string(),
+                        }
                     });
                 } else {
-                    self.marker = Some("• ".to_string());
+                    self.marker = Some("•  ".to_string());
                 }
             }
             Tag::Emphasis => self.italic += 1,
@@ -225,21 +336,20 @@ impl Renderer {
             Tag::Strikethrough => self.strike += 1,
             Tag::Link { .. } => self.link += 1,
             Tag::Image { .. } => self.text("[Bild]", 0),
-            Tag::Table(_) => self.end_line(),
+            Tag::Table(_) => {
+                self.end_line();
+                self.in_table = true;
+                self.table_rows.clear();
+            }
             Tag::TableHead => {
-                self.end_line();
                 self.head_row = true;
-                self.cell = 0;
+                self.row.clear();
             }
-            Tag::TableRow => {
-                self.end_line();
-                self.cell = 0;
-            }
+            Tag::TableRow => self.row.clear(),
             Tag::TableCell => {
-                if self.cell > 0 {
-                    self.text(" │ ", 0);
-                }
-                self.cell += 1;
+                self.cell_text.clear();
+                self.cell_runs.clear();
+                self.cell_len = 0;
             }
             _ => {}
         }
@@ -253,17 +363,29 @@ impl Renderer {
             TagEnd::BlockQuote(_) => self.quote = self.quote.saturating_sub(1),
             TagEnd::List(_) => {
                 self.lists.pop();
+                self.list_level = self.lists.len();
             }
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
             TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
             TagEnd::Link => self.link = self.link.saturating_sub(1),
+            TagEnd::TableCell => {
+                self.row.push(Cell {
+                    text: self.cell_text.clone(),
+                    runs: self.cell_runs.clone(),
+                });
+            }
             TagEnd::TableHead => {
-                self.end_line();
+                self.table_rows.push((true, std::mem::take(&mut self.row)));
                 self.head_row = false;
             }
             TagEnd::TableRow => {
-                self.end_line();
+                self.table_rows.push((false, std::mem::take(&mut self.row)));
+            }
+            TagEnd::Table => {
+                self.in_table = false;
+                let rows = std::mem::take(&mut self.table_rows);
+                self.emit_table(rows);
             }
             _ => {}
         }
@@ -338,6 +460,10 @@ struct Tags {
     code: gtk::TextTag,
     item: gtk::TextTag,
     rule: gtk::TextTag,
+    table_head: gtk::TextTag,
+    table_row: gtk::TextTag,
+    li: [gtk::TextTag; 4],
+    quote_level: [gtk::TextTag; 3],
     bold: gtk::TextTag,
     italic: gtk::TextTag,
     strike: gtk::TextTag,
@@ -358,31 +484,64 @@ impl Tags {
         };
 
         Tags {
-            para: mk(buffer, "para", |tag| tag.pixels_below_lines(9)),
-            h1: heading(buffer, "h1", 1.75, 20),
-            h2: heading(buffer, "h2", 1.45, 16),
-            h3: heading(buffer, "h3", 1.22, 13),
-            h4: heading(buffer, "h4", 1.10, 11),
-            h5: heading(buffer, "h5", 1.00, 10),
-            h6: heading(buffer, "h6", 0.95, 10),
+            // Zeilenabstand 1.5 wie im GitHub-CSS: 7 px Zusatz bei 16 px Grundschrift.
+            para: mk(buffer, "para", |tag| {
+                tag.pixels_below_lines(10).pixels_inside_wrap(7)
+            }),
+            h1: heading(buffer, "h1", 2.00, 26, 12),
+            h2: heading(buffer, "h2", 1.50, 22, 10),
+            h3: heading(buffer, "h3", 1.25, 18, 8),
+            h4: heading(buffer, "h4", 1.10, 16, 6),
+            h5: heading(buffer, "h5", 1.00, 14, 6),
+            h6: mk(buffer, "h6", |tag| {
+                tag.scale(0.85)
+                    .weight(700)
+                    .pixels_above_lines(14)
+                    .pixels_below_lines(6)
+            }),
             quote: mk(buffer, "quote", |tag| {
                 tag.foreground(dim.as_str())
-                    .left_margin(8)
                     .pixels_below_lines(8)
+                    .pixels_inside_wrap(4)
             }),
             code: mk(buffer, "code", |tag| {
                 tag.family("monospace")
                     .paragraph_background(code_bg.as_str())
-                    .scale(0.92)
-                    .left_margin(10)
-                    .right_margin(10)
-                    .pixels_above_lines(3)
-                    .pixels_below_lines(3)
+                    .scale(0.85)
+                    .left_margin(16)
+                    .right_margin(16)
+                    .pixels_above_lines(8)
+                    .pixels_below_lines(8)
+                    .pixels_inside_wrap(4)
             }),
             item: mk(buffer, "item", |tag| tag.pixels_below_lines(4)),
             rule: mk(buffer, "rule", |tag| {
-                tag.foreground(faint.as_str()).pixels_below_lines(12)
+                tag.foreground(faint.as_str())
+                    .pixels_above_lines(16)
+                    .pixels_below_lines(16)
             }),
+            table_head: mk(buffer, "table-head", |tag| {
+                tag.family("monospace")
+                    .scale(0.85)
+                    .weight(700)
+                    .pixels_below_lines(2)
+            }),
+            table_row: mk(buffer, "table-row", |tag| {
+                tag.family("monospace")
+                    .scale(0.85)
+                    .pixels_below_lines(2)
+            }),
+            li: [
+                mk(buffer, "li-1", |tag| tag.left_margin(28).indent(-16)),
+                mk(buffer, "li-2", |tag| tag.left_margin(56).indent(-16)),
+                mk(buffer, "li-3", |tag| tag.left_margin(84).indent(-16)),
+                mk(buffer, "li-4", |tag| tag.left_margin(112).indent(-16)),
+            ],
+            quote_level: [
+                mk(buffer, "quote-1", |tag| tag.left_margin(20)),
+                mk(buffer, "quote-2", |tag| tag.left_margin(40)),
+                mk(buffer, "quote-3", |tag| tag.left_margin(60)),
+            ],
             bold: mk(buffer, "bold", |tag| tag.weight(700)),
             italic: mk(buffer, "italic", |tag| tag.style(pango::Style::Italic)),
             strike: mk(buffer, "strike", |tag| tag.strikethrough(true)),
@@ -392,6 +551,35 @@ impl Tags {
             link: mk(buffer, "link", |tag| {
                 tag.foreground(link).underline(pango::Underline::Single)
             }),
+        }
+    }
+
+    /// Setzt die Lesespalte: Basis-Einzug plus blockabhängige Zusätze.
+    /// TextTag-Maße sind absolut, deshalb müssen alle Tags mitwandern.
+    fn set_column(&self, base: i32) {
+        for tag in [
+            &self.para,
+            &self.h1,
+            &self.h2,
+            &self.h3,
+            &self.h4,
+            &self.h5,
+            &self.h6,
+            &self.item,
+            &self.rule,
+            &self.table_head,
+            &self.table_row,
+        ] {
+            tag.set_left_margin(base);
+            tag.set_right_margin(base);
+        }
+        self.code.set_left_margin(base + 16);
+        self.code.set_right_margin(base + 16);
+        for (index, tag) in self.li.iter().enumerate() {
+            tag.set_left_margin(base + 28 * (index as i32 + 1));
+        }
+        for (index, tag) in self.quote_level.iter().enumerate() {
+            tag.set_left_margin(base + 20 * (index as i32 + 1));
         }
     }
 
@@ -408,16 +596,24 @@ impl Tags {
             Block::Code => &self.code,
             Block::Item => &self.item,
             Block::Rule => &self.rule,
+            Block::TableHead => &self.table_head,
+            Block::TableRow => &self.table_row,
         }
     }
 }
 
-fn heading(buffer: &gtk::TextBuffer, name: &str, scale: f64, above: i32) -> gtk::TextTag {
+fn heading(
+    buffer: &gtk::TextBuffer,
+    name: &str,
+    scale: f64,
+    above: i32,
+    below: i32,
+) -> gtk::TextTag {
     mk(buffer, name, |tag| {
         tag.scale(scale)
             .weight(700)
             .pixels_above_lines(above)
-            .pixels_below_lines(8)
+            .pixels_below_lines(below)
     })
 }
 
@@ -439,6 +635,14 @@ fn apply_tags(buffer: &gtk::TextBuffer, tags: &Tags, lines: &[Line]) {
             let start = buffer.iter_at_offset(line_start);
             let end = buffer.iter_at_offset(line_start + line_len);
             buffer.apply_tag(tags.block(line.block), &start, &end);
+            let level = match line.block {
+                Block::Item => Some(&tags.li[(line.level as usize).min(3)]),
+                Block::Quote => Some(&tags.quote_level[(line.level as usize).min(2)]),
+                _ => None,
+            };
+            if let Some(level) = level {
+                buffer.apply_tag(level, &start, &end);
+            }
         }
         for run in &line.runs {
             let start_off = line_start + run.start as i32;
@@ -474,6 +678,7 @@ pub struct Preview {
     buffer: gtk::TextBuffer,
     tags: Tags,
     palette: gtk::CssProvider,
+    column: std::cell::Cell<i32>,
     lines: RefCell<Vec<Line>>,
 }
 
@@ -487,8 +692,8 @@ impl Preview {
             .editable(false)
             .cursor_visible(false)
             .wrap_mode(gtk::WrapMode::Word)
-            .left_margin(28)
-            .right_margin(28)
+            .left_margin(0)
+            .right_margin(0)
             .top_margin(20)
             .bottom_margin(24)
             .build();
@@ -509,12 +714,27 @@ impl Preview {
             buffer,
             tags,
             palette,
+            column: std::cell::Cell::new(-1),
             lines: RefCell::new(Vec::new()),
         }
     }
 
     pub fn widget(&self) -> &gtk::TextView {
         &self.view
+    }
+
+    /// Textspalte auf Lesebreite begrenzen und zentrieren (wie Apostrophes
+    /// `max-width: 980px; margin: auto`). Wird nach jedem Layout-Wechsel gerufen.
+    pub fn fit_width(&self) {
+        let available = self.view.width();
+        if available <= 0 {
+            return;
+        }
+        let base = ((available - CONTENT_WIDTH) / 2).max(16);
+        if base != self.column.get() {
+            self.column.set(base);
+            self.tags.set_column(base);
+        }
     }
 
     pub fn set_markdown(&self, markdown: &str) {
@@ -564,6 +784,7 @@ impl Preview {
             text: text.to_string(),
             block: Block::Quote,
             runs: Vec::new(),
+            level: 0,
         }]);
     }
 
@@ -655,8 +876,8 @@ mod tests {
     #[test]
     fn lists_get_markers() {
         let lines = render("- eins\n- zwei\n");
-        assert_eq!(lines[0].text, "• eins");
-        assert_eq!(lines[1].text, "• zwei");
+        assert_eq!(lines[0].text, "•  eins");
+        assert_eq!(lines[1].text, "•  zwei");
     }
 
     #[test]

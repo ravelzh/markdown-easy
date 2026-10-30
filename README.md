@@ -73,6 +73,31 @@ eigenen Themes passen Theme-Name und Portal-Einstellung (`prefer-light`) oft nic
 zusammen. Wechselt das Theme oder `color-scheme`, werden Syntax-Schema und
 Vorschaufarben sofort nachgezogen, ohne Neustart.
 
+## Typografie der Vorschau (an Apostrophe angelehnt)
+
+Apostrophe rendert HTML mit GitHubs Markdown-CSS (`media/css/web/base.css`).
+Diese Werte sind übernommen:
+
+| | Apostrophe / GitHub | hier |
+|---|---|---|
+| Grundschrift | 16 px | 16 px (Zoom 50–320 %) |
+| Zeilenhöhe | `line-height: 1.5` | `pixels_inside_wrap` 7 px |
+| Satzbreite | `max-width: 980px; margin: auto` | 760 px Textspalte, zentriert |
+| h1 … h6 | 2 / 1.5 / 1.25 / 1 / .875 / .85 em | identisch |
+| Absatzabstand | `margin-bottom: .625em` | 10 px |
+| Listen | Einzug 2em, hängend | 28 px pro Ebene, `indent -16`, Zeichen • ◦ ▪ |
+| Zitat | 1em Rand + Balken | 20 px pro Ebene + `│`-Balken |
+| Codeblock | `.85em`, `pre` mit 1em Innenabstand | `.85em`, 16 px Einzug, Hintergrund |
+| Tabelle | echte Tabelle mit Zellrahmen | Monospace, Spaltenbreiten ausgerichtet |
+
+Kosten: der Renderer rechnet Listenebenen und Tabellenspalten mit — 4,9 ms statt
+4,5 ms bei 684 KB (Benchmark: `bench_render`).
+
+Was fehlt und warum: **echte Linien** (Trennlinie unter h1/h2, Zellrahmen,
+Zitatbalken als Linie) kann `GtkTextTag` nicht zeichnen — das bräuchte
+eingebettete Widgets (`GtkTextChildAnchor`), was die inkrementelle
+Puffer-Patch-Logik verdoppelt. **Bilder** bleiben als `[Bild]` markiert.
+
 ## Performance-Design
 
 1. **Vorschau patcht statt neu zu bauen** (`src/preview.rs`):
@@ -176,8 +201,9 @@ Schema-Erkennung nach stderr.
 
 ## Bewusste Grenzen (v0.1)
 
-- Tabellen: Zellen als Text mit `│`-Trennern, keine Spaltenbreiten.
+- Tabellen: Monospace mit ausgerichteten Spalten, aber ohne Zellrahmen.
 - Bilder werden als `[Bild]` markiert, nicht angezeigt.
+- Keine Trennlinie unter h1/h2 (Text-Tags kennen keine Rahmen).
 - Kein Regex, keine Groß-/Kleinschreibung-Umschaltung, kein „Alle ersetzen".
 - Scroll-Gleichlauf ist anteilig (Faktor), nicht zeilengenau.
 - Änderungen durch fremde Programme werden nicht erkannt.

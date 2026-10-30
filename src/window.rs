@@ -677,6 +677,7 @@ impl Editor {
             action.set_state(&mode.as_str().to_variant());
         }
         if mode.shows_preview() {
+            self.preview.fit_width();
             self.schedule_preview();
         }
         if mode.shows_editor() {
@@ -1275,6 +1276,7 @@ impl Editor {
             );
             return;
         }
+        self.preview.fit_width();
         self.preview.set_markdown(&self.current_text());
     }
 
