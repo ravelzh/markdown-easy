@@ -12,7 +12,7 @@ use gtk::{gdk, gio, glib, pango};
 use sourceview5::prelude::*;
 
 use crate::preview::{PREVIEW_LIMIT_CHARS, Preview};
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemeMode, ViewMode};
 use crate::theme;
 use crate::zoom::Zoom;
 
@@ -30,11 +30,17 @@ pub struct Editor {
     editor_scroller: gtk::ScrolledWindow,
     preview_scroller: gtk::ScrolledWindow,
     preview: Preview,
-    preview_button: gtk::ToggleButton,
+    mode_buttons: Vec<gtk::ToggleButton>,
+    theme_button: gtk::MenuButton,
     paned: gtk::Paned,
     zoom: Zoom,
     settings: RefCell<Settings>,
     doc: RefCell<Doc>,
+    mode: Cell<ViewMode>,
+    theme_mode: Cell<ThemeMode>,
+    original_theme_name: RefCell<Option<String>>,
+    original_prefer_dark: Cell<bool>,
+    saved_paned: Cell<i32>,
     preview_pending: Cell<bool>,
     closing: Cell<bool>,
 }
@@ -43,10 +49,13 @@ pub fn present(app: &gtk::Application, path: Option<PathBuf>) {
     let editor = Editor::build(app);
     match path {
         Some(path) => editor.load_path(path),
-        None => editor.schedule_preview(),
+        None => {
+            // Leeres Dokument: ohne Editor gäbe es nichts zu sehen.
+            editor.set_view_mode(ViewMode::Editor, false);
+            editor.schedule_preview();
+        }
     }
     editor.window.present();
-    editor.view.grab_focus();
 }
 
 impl Editor {
@@ -124,20 +133,63 @@ impl Editor {
         title.add_css_class("doc-title");
         header.set_title_widget(Some(&title));
 
-        let preview_button = gtk::ToggleButton::builder()
-            .icon_name("view-dual-symbolic")
-            .tooltip_text("Vorschau (F9)")
-            .active(settings.preview)
+        // Umschalter: Editor / Beide / Ansicht
+        let mode_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        mode_box.add_css_class("linked");
+        mode_box.set_tooltip_text(Some("Ansicht (F9 schaltet durch)"));
+        let mut mode_buttons: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
+        for mode in ViewMode::ALL {
+            let button = gtk::ToggleButton::builder()
+                .label(mode.label())
+                .tooltip_text(mode.tooltip())
+                .build();
+            if let Some(first) = mode_buttons.first() {
+                button.set_group(Some(first));
+            }
+            mode_box.append(&button);
+            mode_buttons.push(button);
+        }
+
+        // Design: System / Hell / Dunkel
+        let theme_menu = gio::Menu::new();
+        for mode in ThemeMode::ALL {
+            theme_menu.append(
+                Some(mode.label()),
+                Some(&format!("win.theme-mode::{}", mode.as_str())),
+            );
+        }
+        let theme_button = gtk::MenuButton::builder()
+            .label(settings.theme.label())
+            .tooltip_text("Design")
+            .menu_model(&theme_menu)
             .build();
-        header.pack_end(&preview_button);
+
+        // Menü mit Ansicht- und Design-Einträgen
+        let view_section = gio::Menu::new();
+        for mode in ViewMode::ALL {
+            view_section.append(
+                Some(mode.label()),
+                Some(&format!("win.view-mode::{}", mode.as_str())),
+            );
+        }
+        let theme_section = gio::Menu::new();
+        for mode in ThemeMode::ALL {
+            theme_section.append(
+                Some(&format!("Design: {}", mode.label())),
+                Some(&format!("win.theme-mode::{}", mode.as_str())),
+            );
+        }
+        let view_menu = gio::Menu::new();
+        view_menu.append_section(None, &view_section);
+        view_menu.append_section(None, &theme_section);
 
         let menu = gio::Menu::new();
         menu.append(Some("Neu"), Some("win.new"));
         menu.append(Some("Öffnen…"), Some("win.open"));
         menu.append(Some("Speichern"), Some("win.save"));
         menu.append(Some("Speichern unter…"), Some("win.save-as"));
+        menu.append_submenu(Some("Ansicht"), &view_menu);
         menu.append(Some("Zoom zurücksetzen"), Some("win.zoom-reset"));
-        menu.append(Some("Vorschau"), Some("win.toggle-preview"));
         menu.append(Some("Vollbild"), Some("win.toggle-focus"));
         menu.append(Some("Beenden"), Some("win.quit"));
 
@@ -146,8 +198,10 @@ impl Editor {
             .tooltip_text("Menü")
             .menu_model(&menu)
             .build();
-        header.pack_end(&menu_button);
 
+        header.pack_end(&menu_button);
+        header.pack_end(&theme_button);
+        header.pack_end(&mode_box);
         // --- Statusleiste ----------------------------------------------------
         let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         statusbar.add_css_class("statusbar");
@@ -181,6 +235,16 @@ impl Editor {
         zoom.attach(&view, "zoom-editor", 14.5);
         zoom.attach(preview.widget(), "zoom-preview", 16.0);
 
+        let initial_view = settings.view;
+        let initial_theme = settings.theme;
+        let saved_paned = settings.paned;
+        let original_theme_name = gtk::Settings::default()
+            .and_then(|settings| settings.gtk_theme_name())
+            .map(|name| name.to_string());
+        let original_prefer_dark = gtk::Settings::default()
+            .map(|settings| settings.is_gtk_application_prefer_dark_theme())
+            .unwrap_or(false);
+
         let editor = Rc::new(Editor {
             window,
             title,
@@ -191,18 +255,26 @@ impl Editor {
             editor_scroller,
             preview_scroller,
             preview,
-            preview_button,
+            mode_buttons,
+            theme_button,
             paned,
             zoom,
             settings: RefCell::new(settings),
             doc: RefCell::new(Doc { path: None }),
+            mode: Cell::new(initial_view),
+            theme_mode: Cell::new(initial_theme),
+            original_theme_name: RefCell::new(original_theme_name),
+            original_prefer_dark: Cell::new(original_prefer_dark),
+            saved_paned: Cell::new(saved_paned),
             preview_pending: Cell::new(false),
             closing: Cell::new(false),
         });
 
         editor.wire_actions();
         editor.wire_events();
-        editor.apply_theme();
+        editor.apply_gtk_theme(initial_theme);
+        editor.refresh_scheme();
+        editor.set_view_mode(initial_view, false);
         editor.update_title();
         editor.update_status();
         editor
@@ -272,20 +344,47 @@ impl Editor {
         }
         self.window.add_action(&action);
 
-        // Zustandsbehaftet, damit das Menü einen Haken zeigt und die Einstellung
-        // sichtbar bleibt – Vorschau ist standardmäßig an.
-        let preview_state = self.settings.borrow().preview;
-        let action =
-            gio::SimpleAction::new_stateful("toggle-preview", None, &preview_state.to_variant());
+        // Ansicht: zustandsbehaftet, damit das Menü die aktive Zeile markiert.
+        // Ohne Parameter (F9) wird durchgeschaltet.
+        let initial_view = self.mode.get().as_str();
+        let action = gio::SimpleAction::new_stateful(
+            "view-mode",
+            Some(glib::VariantTy::STRING),
+            &initial_view.to_variant(),
+        );
         {
             let s = self.clone();
-            action.connect_activate(move |action, _| {
-                let next = !action
-                    .state()
-                    .and_then(|state| state.get::<bool>())
-                    .unwrap_or(false);
-                action.set_state(&next.to_variant());
-                s.preview_button.set_active(next);
+            action.connect_activate(move |action, parameter| {
+                let mode = match parameter.and_then(|value| value.get::<String>()) {
+                    Some(value) => match ViewMode::parse(&value) {
+                        Some(mode) => mode,
+                        None => return,
+                    },
+                    None => s.mode.get().next(),
+                };
+                action.set_state(&mode.as_str().to_variant());
+                s.set_view_mode(mode, true);
+            });
+        }
+        self.window.add_action(&action);
+
+        let initial_theme = self.theme_mode.get().as_str();
+        let action = gio::SimpleAction::new_stateful(
+            "theme-mode",
+            Some(glib::VariantTy::STRING),
+            &initial_theme.to_variant(),
+        );
+        {
+            let s = self.clone();
+            action.connect_activate(move |action, parameter| {
+                let Some(value) = parameter.and_then(|value| value.get::<String>()) else {
+                    return;
+                };
+                let Some(mode) = ThemeMode::parse(&value) else {
+                    return;
+                };
+                action.set_state(&mode.as_str().to_variant());
+                s.set_theme_mode(mode);
             });
         }
         self.window.add_action(&action);
@@ -322,20 +421,21 @@ impl Editor {
         self.buffer
             .connect_modified_changed(move |_| s.update_title());
 
+        for (index, button) in self.mode_buttons.iter().enumerate() {
+            let s = self.clone();
+            let mode = ViewMode::ALL[index];
+            button.connect_toggled(move |button| {
+                if button.is_active() && s.mode.get() != mode {
+                    s.set_view_mode(mode, true);
+                }
+            });
+        }
+
+        // Nur im Split-Modus ist die Trennposition eine echte Einstellung.
         let s = self.clone();
-        self.preview_button.connect_toggled(move |button| {
-            let active = button.is_active();
-            s.settings.borrow_mut().preview = active;
-            s.preview_scroller.set_visible(active);
-            if let Some(action) = s
-                .window
-                .lookup_action("toggle-preview")
-                .and_then(|action| action.downcast::<gio::SimpleAction>().ok())
-            {
-                action.set_state(&active.to_variant());
-            }
-            if active {
-                s.schedule_preview();
+        self.paned.connect_position_notify(move |paned| {
+            if s.mode.get() == ViewMode::Split {
+                s.saved_paned.set(paned.position().max(160));
             }
         });
 
@@ -346,16 +446,107 @@ impl Editor {
 
         // Theme-Wechsel zur Laufzeit übernehmen (hell <-> dunkel, Theme-Editor).
         let s = self.clone();
-        theme::watch(move || s.apply_theme());
+        theme::watch(move || s.refresh_scheme());
 
-        // Nach dem ersten Map ist der Style aufgelöst: Farben korrigieren.
+        // Nach dem ersten Map ist der Style aufgelöst: Farben nachziehen.
         let s = self.clone();
-        self.window.connect_map(move |_| s.apply_theme());
+        self.window.connect_map(move |_| {
+            if s.theme_mode.get() == ThemeMode::System {
+                s.refresh_scheme();
+            } else {
+                s.verify_gtk_theme();
+            }
+        });
     }
 
-    /// Style-Scheme und Vorschaufarben an das aktuelle System-Theme anpassen.
-    fn apply_theme(&self) {
-        let dark = theme::dark_for(&self.view);
+    /// Ansicht umschalten. `persist` steuert, ob die Wahl gespeichert wird
+    /// (beim Start mit leerem Dokument nicht, damit die Vorgabe erhalten bleibt).
+    fn set_view_mode(self: &Rc<Self>, mode: ViewMode, persist: bool) {
+        self.mode.set(mode);
+        if persist {
+            self.settings.borrow_mut().view = mode;
+        }
+
+        self.editor_scroller.set_visible(mode.shows_editor());
+        self.preview_scroller.set_visible(mode.shows_preview());
+        if mode == ViewMode::Split {
+            self.paned.set_position(self.saved_paned.get());
+        }
+        for (index, button) in self.mode_buttons.iter().enumerate() {
+            button.set_active(index == mode.index());
+        }
+        if let Some(action) = self
+            .window
+            .lookup_action("view-mode")
+            .and_then(|action| action.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&mode.as_str().to_variant());
+        }
+        if mode.shows_preview() {
+            self.schedule_preview();
+        }
+        if mode.shows_editor() {
+            self.view.grab_focus();
+        } else {
+            self.preview.widget().grab_focus();
+        }
+    }
+
+    fn set_theme_mode(self: &Rc<Self>, mode: ThemeMode) {
+        self.theme_mode.set(mode);
+        self.theme_button.set_label(mode.label());
+        {
+            let mut settings = self.settings.borrow_mut();
+            settings.theme = mode;
+            settings.save();
+        }
+        self.apply_gtk_theme(mode);
+        self.verify_gtk_theme();
+    }
+
+    /// Theme-Name und Prefer-Dark so setzen, wie es der Modus verlangt.
+    /// Nur bei echten Änderungen, damit der Theme-Watcher nicht oszilliert.
+    fn apply_gtk_theme(&self, mode: ThemeMode) {
+        let Some(settings) = gtk::Settings::default() else {
+            return;
+        };
+        let original = self.original_theme_name.borrow().clone();
+
+        set_theme_name(&settings, original.as_deref());
+        match mode {
+            ThemeMode::System => set_prefer_dark(&settings, self.original_prefer_dark.get()),
+            ThemeMode::Dark => set_prefer_dark(&settings, true),
+            ThemeMode::Light => set_prefer_dark(&settings, false),
+        }
+    }
+
+    /// Prüfen, ob der Wunsch wirklich erreicht wurde: viele Themes haben keine
+    /// zweite Variante (RavelOS-HUD-Phosphor ist auch ohne Prefer-Dark dunkel).
+    /// Läuft im Idle, weil GTK den Stil erst dann neu auflöst.
+    fn verify_gtk_theme(self: &Rc<Self>) {
+        let s = self.clone();
+        glib::idle_add_local_once(move || {
+            let mode = s.theme_mode.get();
+            if mode != ThemeMode::System {
+                let want_dark = mode == ThemeMode::Dark;
+                if theme::dark_for(&s.view) != want_dark
+                    && let (Some(settings), Some(fallback)) =
+                        (gtk::Settings::default(), fallback_theme(want_dark))
+                {
+                    set_theme_name(&settings, Some(fallback));
+                }
+            }
+            s.refresh_scheme();
+        });
+    }
+
+    /// Syntax-Schema und Vorschau-Palette an den (ggf. erzwungenen) Modus anpassen.
+    fn refresh_scheme(&self) {
+        let dark = match self.theme_mode.get() {
+            ThemeMode::System => theme::dark_for(&self.view),
+            ThemeMode::Dark => true,
+            ThemeMode::Light => false,
+        };
         let scheme_id = if dark { "oblivion" } else { "classic" };
         let manager = sourceview5::StyleSchemeManager::default();
 
@@ -374,7 +565,10 @@ impl Editor {
             .set_palette(background.as_deref(), foreground.as_deref(), dark);
 
         if std::env::var_os("MARKDOWN_EASY_DEBUG").is_some() {
-            eprintln!("[theme] dark={dark} scheme={scheme_id} bg={background:?} fg={foreground:?}");
+            eprintln!(
+                "[theme] mode={:?} dark={dark} scheme={scheme_id} bg={background:?} fg={foreground:?}",
+                self.theme_mode.get()
+            );
         }
     }
 
@@ -544,8 +738,7 @@ impl Editor {
         self.doc.borrow_mut().path = None;
         self.update_title();
         self.update_status();
-        self.schedule_preview();
-        self.view.grab_focus();
+        self.set_view_mode(ViewMode::Editor, false);
     }
 
     fn save(self: &Rc<Self>, save_as: bool) {
@@ -677,15 +870,58 @@ impl Editor {
     fn persist(&self) {
         let mut settings = self.settings.borrow_mut();
         settings.zoom = self.zoom.level();
-        settings.preview = self.preview_scroller.is_visible();
+        settings.view = self.mode.get();
+        settings.theme = self.theme_mode.get();
         settings.width = self.window.width().max(480);
         settings.height = self.window.height().max(360);
-        settings.paned = self.paned.position().max(160);
+        // Trennposition nur übernehmen, wenn sie gerade sichtbar ist.
+        if self.mode.get() == ViewMode::Split {
+            settings.paned = self.paned.position().max(160);
+        } else {
+            settings.paned = self.saved_paned.get().max(160);
+        }
         settings.save();
     }
 }
 
 // ------------------------------------------------------------- Hilfsfunktionen
+
+fn set_prefer_dark(settings: &gtk::Settings, dark: bool) {
+    if settings.is_gtk_application_prefer_dark_theme() != dark {
+        settings.set_gtk_application_prefer_dark_theme(dark);
+    }
+}
+
+fn set_theme_name(settings: &gtk::Settings, name: Option<&str>) {
+    let current = settings.gtk_theme_name().map(|value| value.to_string());
+    if current.as_deref() != name {
+        settings.set_gtk_theme_name(name);
+    }
+}
+
+/// Rückfall-Theme, wenn das System-Theme die gewünschte Variante nicht mitbringt
+/// (z. B. ein Theme, das nur dunkel existiert). Mint-Y bzw. Adwaita sind immer da.
+fn fallback_theme(want_dark: bool) -> Option<&'static str> {
+    let candidates: [&'static str; 2] = if want_dark {
+        ["Mint-Y-Dark", "Adwaita-dark"]
+    } else {
+        ["Mint-Y", "Adwaita"]
+    };
+    candidates.into_iter().find(|name| theme_exists(name))
+}
+
+fn theme_exists(name: &str) -> bool {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+        roots.push(PathBuf::from(data).join("themes"));
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(&home).join(".local/share/themes"));
+        roots.push(PathBuf::from(home).join(".themes"));
+    }
+    roots.push(PathBuf::from("/usr/share/themes"));
+    roots.iter().any(|root| root.join(name).is_dir())
+}
 
 fn confirm(
     parent: &gtk::ApplicationWindow,

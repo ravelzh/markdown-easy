@@ -1,6 +1,6 @@
 [package]
 name = "markdown-easy"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Markdown Easy — minimaler, schneller Markdown-Editor für Linux Mint (GTK4 + GtkSourceView, kein WebView)"

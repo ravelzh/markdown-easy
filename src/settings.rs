@@ -1,17 +1,114 @@
 //! Winzige Persistenz ohne GSettings-Schema und ohne zusätzliche Crates.
 //!
-//! Format: `key=value` pro Zeile in `$XDG_CONFIG_HOME/markdown-editor/config.ini`.
+//! Format: `key=value` pro Zeile in `$XDG_CONFIG_HOME/markdown-easy/config.ini`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::zoom::{DEFAULT_LEVEL, STEPS};
 
+/// Ansicht beim Öffnen eines Dokuments.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViewMode {
+    Editor,
+    Split,
+    Viewer,
+}
+
+impl ViewMode {
+    pub const ALL: [ViewMode; 3] = [ViewMode::Editor, ViewMode::Split, ViewMode::Viewer];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewMode::Editor => "editor",
+            ViewMode::Split => "split",
+            ViewMode::Viewer => "viewer",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == value)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::Editor => "Editor",
+            ViewMode::Split => "Beide",
+            ViewMode::Viewer => "Ansicht",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            ViewMode::Editor => "Nur Quelltext",
+            ViewMode::Split => "Quelltext und Vorschau",
+            ViewMode::Viewer => "Nur Vorschau",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            ViewMode::Editor => 0,
+            ViewMode::Split => 1,
+            ViewMode::Viewer => 2,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            ViewMode::Editor => ViewMode::Split,
+            ViewMode::Split => ViewMode::Viewer,
+            ViewMode::Viewer => ViewMode::Editor,
+        }
+    }
+
+    pub fn shows_editor(self) -> bool {
+        self != ViewMode::Viewer
+    }
+
+    pub fn shows_preview(self) -> bool {
+        self != ViewMode::Editor
+    }
+}
+
+/// Design: dem System folgen oder es erzwingen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ThemeMode {
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    pub const ALL: [ThemeMode; 3] = [ThemeMode::System, ThemeMode::Dark, ThemeMode::Light];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ThemeMode::System => "system",
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|mode| mode.as_str() == value)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemeMode::System => "System",
+            ThemeMode::Dark => "Dunkel",
+            ThemeMode::Light => "Hell",
+        }
+    }
+}
+
 pub struct Settings {
     path: PathBuf,
     values: HashMap<String, String>,
     pub zoom: usize,
-    pub preview: bool,
+    pub view: ViewMode,
+    pub theme: ThemeMode,
     pub width: i32,
     pub height: i32,
     pub paned: i32,
@@ -24,7 +121,9 @@ impl Settings {
             path,
             values: HashMap::new(),
             zoom: DEFAULT_LEVEL,
-            preview: true,
+            // Beim Öffnen eines Dokuments startet Markdown Easy in der Ansicht.
+            view: ViewMode::Viewer,
+            theme: ThemeMode::System,
             width: 1180,
             height: 820,
             paned: 620,
@@ -50,7 +149,24 @@ impl Settings {
             .get_usize("zoom")
             .unwrap_or(settings.zoom)
             .min(STEPS.len() - 1);
-        settings.preview = settings.get_bool("preview").unwrap_or(settings.preview);
+        settings.view = settings
+            .get("view")
+            .and_then(ViewMode::parse)
+            // Migration: alte Versionen kannten nur preview=0/1
+            .or_else(|| {
+                settings.get("preview").map(|value| {
+                    if matches!(value, "1" | "true" | "yes" | "on") {
+                        ViewMode::Split
+                    } else {
+                        ViewMode::Editor
+                    }
+                })
+            })
+            .unwrap_or(settings.view);
+        settings.theme = settings
+            .get("theme")
+            .and_then(ThemeMode::parse)
+            .unwrap_or(settings.theme);
         settings.width = settings
             .get_i32("width")
             .unwrap_or(settings.width)
@@ -65,7 +181,8 @@ impl Settings {
 
     pub fn save(&mut self) {
         self.store("zoom", self.zoom.to_string());
-        self.store("preview", if self.preview { "1" } else { "0" }.to_string());
+        self.store("view", self.view.as_str().to_string());
+        self.store("theme", self.theme.as_str().to_string());
         self.store("width", self.width.to_string());
         self.store("height", self.height.to_string());
         self.store("paned", self.paned.to_string());
@@ -101,11 +218,6 @@ impl Settings {
 
     fn get_i32(&self, key: &str) -> Option<i32> {
         self.get(key).and_then(|value| value.parse().ok())
-    }
-
-    fn get_bool(&self, key: &str) -> Option<bool> {
-        self.get(key)
-            .map(|value| matches!(value, "1" | "true" | "yes" | "on"))
     }
 }
 

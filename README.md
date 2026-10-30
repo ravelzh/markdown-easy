@@ -38,6 +38,21 @@ Zwei bewusste Entscheidungen:
 - **Kein HTML-Renderer.** `pulldown-cmark` liefert Events, die direkt zu GTK-Text-Tags
   werden. Damit entfallen WebKit, JavaScript und der komplette HTML-Parsepfad.
 
+### Ansicht und Design
+
+Beim Öffnen einer Datei startet Markdown Easy in der **Ansicht** (nur Vorschau).
+In der Kopfleiste schaltet ein Dreifach-Umschalter zwischen **Editor**, **Beide**
+und **Ansicht**; `F9` schaltet durch, die Wahl wird gespeichert. Ein leeres
+Dokument (Start ohne Datei, `Ctrl+N`) beginnt immer im Editor — in der Vorschau
+gäbe es nichts zu tippen.
+
+Rechts daneben steht der Design-Knopf: **System**, **Hell** oder **Dunkel**.
+„System" folgt dem Theme, „Hell"/„Dunkel" erzwingen die Variante (über
+`gtk-application-prefer-dark-theme`). Bringt das System-Theme die gewünschte
+Variante nicht mit (RavelOS-HUD-Phosphor existiert nur dunkel), wird im Idle
+geprüft und auf `Mint-Y` / `Mint-Y-Dark` (bzw. `Adwaita` / `Adwaita-dark`)
+ausgewichen. Beides steht auch im Menü unter **Ansicht**.
+
 ### Theme folgt dem System — auch zur Laufzeit
 
 Hell/Dunkel wird nicht am Theme-Namen geraten, sondern an der tatsächlich
@@ -67,15 +82,17 @@ Vorschaufarben sofort nachgezogen, ohne Neustart.
 `$XDG_CONFIG_HOME/markdown-easy/config.ini` (wird beim Beenden geschrieben):
 
 ```ini
-preview=1   # Vorschau standardmäßig an
-zoom=5      # Index in die Zoom-Stufen, 5 = 100 %
+view=viewer  # editor | split | viewer – Startansicht beim Öffnen einer Datei
+theme=system # system | dark | light
+zoom=5       # Index in die Zoom-Stufen, 5 = 100 %
 width=1180
 height=820
-paned=620
+paned=620    # Trennposition im Modus "Beide"
 ```
 
-Die Vorschau lässt sich zusätzlich jederzeit über `F9`, den Kopfleisten-Knopf oder
-das Menü (Haken bei „Vorschau") umschalten; der Zustand wird gespeichert.
+Alles davon ist auch über Kopfleiste und Menü erreichbar; die Datei ist nur die
+persistente Ablage. Ein `preview=0/1` aus früheren Versionen wird beim ersten
+Start automatisch auf `view=editor` bzw. `view=split` migriert.
 
 ## Gemessen (Zielsystem: Ryzen AI 9 HX 370 / Radeon 890M, Mint 22.3, Release)
 
@@ -103,7 +120,7 @@ docker run --rm -v "$PWD":/src:ro -w /work markdown-dev bash -c 'cp -r /src/. /w
 |---|---|
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` | Neu / Öffnen / Speichern / Speichern unter |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom (auch `Ctrl`+Mausrad) |
-| `F9` | Vorschau ein/aus |
+| `F9` | Ansicht durchschalten (Editor → Beide → Ansicht) |
 | `F11` | Vollbild |
 | `Ctrl+Q` | Beenden (mit Rückfrage bei Änderungen) |
 
