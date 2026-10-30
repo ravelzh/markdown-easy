@@ -41,10 +41,8 @@ pub const APP_CSS: &str = r#"
   margin-left: 24px;
   opacity: 0.65;
 }
-.menu-caption {
-  font-size: 85%;
-  opacity: 0.55;
-  margin: 10px 0 5px 6px;
+.menu-tools {
+  margin: 2px 2px 0 2px;
 }
 .menu-sep {
   background-color: alpha(currentColor, 0.18);

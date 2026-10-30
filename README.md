@@ -57,10 +57,12 @@ links Neu, Öffnen (mit Zuletzt-Liste aus dem systemweiten Recent-Manager) und
 Speichern, rechts Ansicht, Suche und Menü (`F10`).
 
 Das **Drei-Punkte-Menü** ist ein echtes Widget-Popover wie bei Apostrophe, kein
-Menümodell — nur so lassen sich Icons darstellen. Oben stehen drei beschriftete
-Gruppen: **Zoom** (−  100 %  +, Klick auf die Prozentzahl setzt zurück),
-**Design** (Zahnrad = System, Mond = Dunkel, Sonne = Hell) und **Darstellung**
-(Schalter für GPU-Beschleunigung), darunter die Aktionen mit ihren Kürzeln. „System" folgt dem Theme, „Hell"/„Dunkel" erzwingen
+Menümodell — nur so lassen sich Icons darstellen. Ganz oben steht eine Werkzeugzeile:
+links der Zoom-Stepper (−  100 %  +, Klick auf die Prozentzahl setzt zurück),
+rechts der Design-Umschalter (Zahnrad = System, Mond = Dunkel, Sonne = Hell).
+Darunter der Schalter für die GPU-Beschleunigung, dann die Aktionen mit ihren
+Kürzeln. Bewusst ohne Zwischenüberschriften — die Symbole erklären sich über
+Tooltips. „System" folgt dem Theme, „Hell"/„Dunkel" erzwingen
 die Variante über `gtk-application-prefer-dark-theme`. Bringt das System-Theme
 die gewünschte Variante nicht mit (RavelOS-HUD-Phosphor existiert nur dunkel),
 wird im Idle geprüft und auf `Mint-Y` / `Mint-Y-Dark` (bzw. `Adwaita` /

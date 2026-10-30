@@ -256,7 +256,7 @@ impl Editor {
         // Menü: eigenes Popover mit Widgets (wie Apostrophe) – nur so lassen sich
         // Icons und ein Design-Umschalter sauber darstellen.
         let menu_list = gtk::Box::new(gtk::Orientation::Vertical, 1);
-        menu_list.set_width_request(260);
+        menu_list.set_width_request(304);
         menu_list.set_margin_top(10);
         menu_list.set_margin_bottom(10);
         menu_list.set_margin_start(10);
@@ -1240,51 +1240,53 @@ impl Editor {
             list.remove(&child);
         }
 
-        // Zoom
-        list.append(&menu_caption("Zoom"));
-        let zoom_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        zoom_row.add_css_class("linked");
-        zoom_row.set_halign(gtk::Align::Center);
+        // Werkzeugzeile: Zoom-Stepper links, Design-Umschalter rechts
+        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        tools.add_css_class("menu-tools");
+        tools.set_margin_bottom(8);
+
+        let stepper = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        stepper.add_css_class("linked");
+        stepper.add_css_class("stepper");
 
         let zoom_out = gtk::Button::builder()
-            .icon_name("zoom-out-symbolic")
+            .label("−")
             .tooltip_text("Kleiner (Ctrl+-)")
-            .width_request(46)
+            .width_request(38)
             .build();
         zoom_out.set_action_name(Some("win.zoom-out"));
 
         let zoom_button = gtk::Button::builder()
             .label(format!("{} %", self.zoom.percent()))
             .tooltip_text("Zoom zurücksetzen (Ctrl+0)")
-            .width_request(78)
+            .width_request(66)
             .build();
         zoom_button.set_action_name(Some("win.zoom-reset"));
 
         let zoom_in = gtk::Button::builder()
-            .icon_name("zoom-in-symbolic")
+            .label("+")
             .tooltip_text("Größer (Ctrl++)")
-            .width_request(46)
+            .width_request(38)
             .build();
         zoom_in.set_action_name(Some("win.zoom-in"));
 
-        zoom_row.append(&zoom_out);
-        zoom_row.append(&zoom_button);
-        zoom_row.append(&zoom_in);
+        stepper.append(&zoom_out);
+        stepper.append(&zoom_button);
+        stepper.append(&zoom_in);
         *self.zoom_button.borrow_mut() = zoom_button;
-        list.append(&zoom_row);
+        tools.append(&stepper);
 
-        // Design
-        list.append(&menu_caption("Design"));
         let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         theme_row.add_css_class("linked");
-        theme_row.set_halign(gtk::Align::Center);
+        theme_row.set_halign(gtk::Align::End);
+        theme_row.set_hexpand(true);
         let mut theme_buttons: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
         for mode in ThemeMode::ALL {
             let button = gtk::ToggleButton::builder()
                 .icon_name(mode.icon())
                 .tooltip_text(mode.label())
                 .active(mode == self.theme_mode.get())
-                .width_request(46)
+                .width_request(40)
                 .build();
             if let Some(first) = theme_buttons.first() {
                 button.set_group(Some(first));
@@ -1298,23 +1300,33 @@ impl Editor {
             theme_row.append(&button);
             theme_buttons.push(button);
         }
-        list.append(&theme_row);
+        tools.append(&theme_row);
         *self.theme_buttons.borrow_mut() = theme_buttons;
+        list.append(&tools);
 
-        // Darstellung
-        list.append(&menu_caption("Darstellung"));
-        let gpu = gtk::CheckButton::builder()
-            .label("GPU-Beschleunigung")
+        // Darstellung: Schalter rechts, Label links (ohne Überschrift)
+        let gpu_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        gpu_row.set_margin_start(4);
+        gpu_row.set_margin_end(4);
+
+        let gpu_label = gtk::Label::new(Some("GPU-Beschleunigung"));
+        gpu_label.set_xalign(0.0);
+        gpu_label.set_hexpand(true);
+        gpu_label.set_tooltip_text(Some(
+            "WebKit sofort wirksam, GTK-Renderer nach dem Neustart",
+        ));
+        let gpu_switch = gtk::Switch::builder()
             .active(self.settings.borrow().gpu)
+            .valign(gtk::Align::Center)
             .tooltip_text("WebKit sofort wirksam, GTK-Renderer nach dem Neustart")
             .build();
-        gpu.set_margin_start(6);
-        gpu.set_margin_bottom(6);
         {
             let s = self.clone();
-            gpu.connect_toggled(move |button| s.set_gpu(button.is_active()));
+            gpu_switch.connect_active_notify(move |switch| s.set_gpu(switch.is_active()));
         }
-        list.append(&gpu);
+        gpu_row.append(&gpu_label);
+        gpu_row.append(&gpu_switch);
+        list.append(&gpu_row);
 
         let groups: [&[(&str, &str, &str)]; 3] = [
             &[
@@ -1490,14 +1502,6 @@ fn mark_recent(path: &Path) {
     let file = gio::File::for_path(path);
     let uri = file.uri();
     gtk::RecentManager::default().add_item(uri.as_str());
-}
-
-fn menu_caption(text: &str) -> gtk::Label {
-    let label = gtk::Label::new(Some(text));
-    label.add_css_class("menu-caption");
-    label.set_xalign(0.0);
-    label.set_margin_start(6);
-    label
 }
 
 fn menu_separator() -> gtk::Separator {
