@@ -20,6 +20,7 @@ pub struct HtmlPreview {
     /// Blöcke, die auf das Ende des ersten Ladevorgangs warten.
     pending: RefCell<Option<Vec<String>>>,
     /// CSS und Basis-Pfad, die nach dem Laden gesetzt werden sollen.
+    settings: webkit6::Settings,
     style: RefCell<Option<String>>,
     base: RefCell<Option<String>>,
     dark: Cell<bool>,
@@ -36,6 +37,7 @@ impl HtmlPreview {
         let view = webkit6::WebView::new();
         // Weniger Speicher: kein Audio/Video, kein WebGL, kein Caching ganzer Seiten.
         let settings = webkit6::Settings::new();
+        settings.set_hardware_acceleration_policy(webkit6::HardwareAccelerationPolicy::Always);
         settings.set_enable_media(false);
         settings.set_enable_webaudio(false);
         settings.set_enable_webgl(false);
@@ -53,6 +55,7 @@ impl HtmlPreview {
             view,
             blocks: RefCell::new(Vec::new()),
             pending: RefCell::new(None),
+            settings,
             style: RefCell::new(None),
             base: RefCell::new(None),
             dark: Cell::new(dark),
@@ -167,6 +170,15 @@ impl HtmlPreview {
             let payload = serde_json::to_string(&base).unwrap_or_default();
             self.eval(&format!("document.querySelector('base').href = {payload};"));
         }
+    }
+
+    /// GPU-Beschleunigung von WebKit umschalten (wirkt sofort).
+    pub fn set_gpu(&self, enabled: bool) {
+        self.settings.set_hardware_acceleration_policy(if enabled {
+            webkit6::HardwareAccelerationPolicy::Always
+        } else {
+            webkit6::HardwareAccelerationPolicy::Never
+        });
     }
 
     pub fn set_zoom(&self, percent: i32) {
@@ -330,7 +342,7 @@ fn highlight_code(code: &str, language: &str, dark: bool) -> String {
     let theme = themes
         .themes
         .get(if dark {
-            "base16-ocean.dark"
+            "base16-eighties.dark"
         } else {
             "InspiredGitHub"
         })
@@ -412,19 +424,23 @@ window.__setStyle = function (css) {
 </body></html>"#;
 
 fn style(dark: bool, background: &str, foreground: &str) -> String {
-    let (muted, border, code_bg, link, quote_border) = if dark {
+    let (muted, border, code_bg, code_bg2, code_tag, link, quote_border) = if dark {
         (
             "rgba(255,255,255,0.62)",
-            "rgba(255,255,255,0.14)",
-            "rgba(255,255,255,0.08)",
+            "rgba(255,255,255,0.16)",
+            "rgba(255,255,255,0.10)",
+            "rgba(0,0,0,0.30)",
+            "rgba(120,174,237,0.65)",
             "#78aeed",
             "rgba(255,255,255,0.22)",
         )
     } else {
         (
             "#5c6066",
-            "rgba(0,0,0,0.10)",
-            "rgba(0,0,0,0.055)",
+            "rgba(0,0,0,0.12)",
+            "rgba(0,0,0,0.075)",
+            "rgba(0,0,0,0.045)",
+            "rgba(28,113,216,0.55)",
             "#1c71d8",
             "rgba(0,0,0,0.20)",
         )
@@ -436,6 +452,8 @@ fn style(dark: bool, background: &str, foreground: &str) -> String {
         .replace("$MUTED$", muted)
         .replace("$BORDER$", border)
         .replace("$CODEBG$", code_bg)
+        .replace("$CODEBG2$", code_bg2)
+        .replace("$CODETAG$", code_tag)
         .replace("$LINK$", link)
         .replace("$QUOTEBORDER$", quote_border)
 }
@@ -481,20 +499,29 @@ li > p { margin-bottom: 8px; }
 li::marker { color: $MUTED$; }
 code, kbd, samp {
   font-family: monospace;
-  font-size: 0.875em;
+  font-size: 0.9em;
   background: $CODEBG$;
+  border: 1px solid $BORDER$;
   border-radius: 4px;
-  padding: 0.15em 0.35em;
+  padding: 0.12em 0.32em;
 }
 pre {
-  background: $CODEBG$;
-  border-radius: 6px;
+  background: $CODEBG2$;
+  border-left: 3px solid $CODETAG$;
+  border-radius: 4px;
   padding: 14px 16px;
-  margin: 12px 0;
+  margin: 14px 0;
   overflow-x: auto;
-  line-height: 1.45;
+  line-height: 1.5;
+  font-size: 0.95em;
 }
-pre code { background: none; padding: 0; font-size: 0.875em; }
+pre code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: 1em;
+  color: $FG$;
+}
 table {
   border-collapse: collapse;
   margin: 14px 0;

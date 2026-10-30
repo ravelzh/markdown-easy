@@ -57,10 +57,10 @@ links Neu, Öffnen (mit Zuletzt-Liste aus dem systemweiten Recent-Manager) und
 Speichern, rechts Ansicht, Suche und Menü (`F10`).
 
 Das **Drei-Punkte-Menü** ist ein echtes Widget-Popover wie bei Apostrophe, kein
-Menümodell — nur so lassen sich Icons darstellen. Oben steht ein Zoom-Regler
-(−  100 %  +, Klick auf die Prozentzahl setzt zurück), darunter der
-Design-Umschalter als Icon-Reihe (Zahnrad = System, Mond = Dunkel, Sonne = Hell)
-und die Aktionen mit ihren Kürzeln. „System" folgt dem Theme, „Hell"/„Dunkel" erzwingen
+Menümodell — nur so lassen sich Icons darstellen. Oben stehen drei beschriftete
+Gruppen: **Zoom** (−  100 %  +, Klick auf die Prozentzahl setzt zurück),
+**Design** (Zahnrad = System, Mond = Dunkel, Sonne = Hell) und **Darstellung**
+(Schalter für GPU-Beschleunigung), darunter die Aktionen mit ihren Kürzeln. „System" folgt dem Theme, „Hell"/„Dunkel" erzwingen
 die Variante über `gtk-application-prefer-dark-theme`. Bringt das System-Theme
 die gewünschte Variante nicht mit (RavelOS-HUD-Phosphor existiert nur dunkel),
 wird im Idle geprüft und auf `Mint-Y` / `Mint-Y-Dark` (bzw. `Adwaita` /
@@ -86,25 +86,33 @@ Update-Pfad:
 | Update | `load_html()` bei jeder Änderung → Dokument neu laden (Flackern, Scrollsprung) | Hülle **einmal** laden, danach `to_blocks()` → JavaScript patcht nur die geänderten Blöcke (`replaceWith`) |
 | Scrollstand | geht beim Neuladen verloren | bleibt erhalten |
 
-Dadurch kommen Eigenschaften dazu, die das `GtkTextView` nicht kann: echte
-Tabellen mit Rahmen, **Bilder** (relative Pfade über die Basis-URI der Datei),
-Links öffnen im Systembrowser, CSS mit `line-height`, `max-width` und
-`border-bottom` unter h1/h2.
+Der Preis, gemessen mit derselben Datei:
 
-Der Preis, gemessen mit derselben Datei (`real.md`):
-
-| Renderer | RSS gesamt |
+| Situation | RSS gesamt |
 |---|---|
-| `renderer=web` (Standard) | **~415 MB** (App 186 + Web-Prozess 182 + Netzwerk 47) |
-| `renderer=native` | **~156 MB** |
+| Start im Editor-Modus (Vorschau noch nicht gebaut) | **~148 MB** |
+| Vorschau sichtbar (`renderer=web`) | **~400 MB** |
+| Großes Dokument (1,8 MB) mit `renderer=native` | **1352 MB** → deshalb greift dort WebKit (~546 MB) |
 
-Deshalb bleibt die native Darstellung erhalten: umschaltbar über
-`renderer=web|native` in der Konfiguration – sinnvoll für sehr große Dateien
-oder Systeme ohne WebKit. Funktional identisch, nur ohne Bilder, echte Tabellen
-und Zellrahmen.
+Daraus folgen zwei Vorkehrungen:
 
-Was auch mit WebKit fehlt: **Syntax-Highlighting** in Codeblöcken (Apostrophe
-nutzt highlight.js) und **MathJax/KaTeX** (Mathe erscheint als Text).
+- **Lazy:** Die WebView entsteht erst, wenn die Vorschau zum ersten Mal sichtbar
+  wird. Wer nur editiert, zahlt die ~250 MB WebKit-Aufschlag nie.
+- **Fallback in beide Richtungen:** Bei mehr als 100 000 Zeichen nimmt der Viewer
+  WebKit auch dann, wenn `renderer=native` eingestellt ist — die native
+  Darstellung setzt pro Zeile mehrere Text-Tags und wächst mit dem Dokument
+  (1,8 MB ≈ 1,3 GB), WebKit bleibt konstant. In der Statusleiste steht dann
+  „WebKit (großes Dokument)".
+
+### GPU-Beschleunigung
+
+Im Drei-Punkte-Menü unter **Darstellung** abschaltbar:
+
+- **WebKit** übernimmt die Änderung sofort (`hardware-acceleration-policy`)
+- **GTK** (der Renderer des Fensters) liest `GSK_RENDERER` beim Start — die
+  Einstellung wirkt dort **nach einem Neustart** (das steht auch im Tooltip)
+- `MARKDOWN_EASY_DEBUG=1 markdown-easy` zeigt, was gerade läuft:
+  `[gpu] Display=:0 GSK-Renderer=GskGLRenderer Vorschau=WebKit`
 
 ## Markdown-Standard: was unterstützt wird
 
@@ -125,7 +133,7 @@ ihr Stand in der Darstellung:
 | nackte URLs (GFM-Autolink) | ✗ kann `pulldown-cmark` 0.13 nicht (`ENABLE_GFM` = Alerts) |
 | rohes HTML | ✗ wird verworfen |
 | Bilder | ~ Alt-Text mit 🖼-Marker, keine Bildanzeige |
-| Syntax-Highlighting der Codeblöcke | ✓ `syntect` (reines Rust, ~200 Sprachen) |
+| Syntax-Highlighting der Codeblöcke | ✓ `syntect` (reines Rust, ~200 Sprachen), Theme `base16-eighties.dark` bzw. `InspiredGitHub`; Codeblöcke mit linker Farbkante und eigenem Hintergrund |
 | Fußnoten am Dokumentende | ✓ GitHub/pandoc-Anordnung (Definitionen werden gesammelt) |
 | Hoch-/Tiefstellung `^x^`, `~x~` | ✓ (pandoc-kompatibel, wie Apostrophe) |
 | Mathe-Darstellung | ✗ nur als Text — kein MathJax/KaTeX |

@@ -20,6 +20,12 @@ fn main() -> glib::ExitCode {
         return glib::ExitCode::SUCCESS;
     }
 
+    // GPU-Wahl muss vor gtk::init() stehen: GSK liest die Variable beim Start.
+    if !settings::Settings::load().gpu && std::env::var_os("GSK_RENDERER").is_none() {
+        // SAFETY: läuft vor dem Start jeglicher Threads.
+        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
+    }
+
     let app = gtk::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_OPEN)

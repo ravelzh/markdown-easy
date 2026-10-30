@@ -310,10 +310,7 @@ impl Editor {
         // --- Zoom ------------------------------------------------------------
         let zoom = Zoom::new(settings.zoom);
         zoom.attach(&view, "zoom-editor", 14.5);
-        // Native Vorschau zoomt über CSS, WebKit über seinen eigenen Faktor.
-        if !viewer.is_web() {
-            zoom.attach(&viewer.widget(), "zoom-preview", 16.0);
-        }
+        // Der Zoom der Vorschau läuft im Viewer (CSS bzw. WebKit-Faktor).
 
         let initial_view = settings.view;
         let initial_theme = settings.theme;
@@ -369,6 +366,7 @@ impl Editor {
         editor.build_menu();
         editor.apply_gtk_theme(initial_theme);
         editor.viewer.set_zoom(editor.zoom.percent());
+        editor.viewer.set_gpu(editor.settings.borrow().gpu);
         editor.refresh_scheme();
         editor.set_view_mode(initial_view, false);
         editor.update_title();
@@ -692,6 +690,25 @@ impl Editor {
             self.view.grab_focus();
         } else {
             self.viewer.widget().grab_focus();
+        }
+    }
+
+    fn set_gpu(self: &Rc<Self>, enabled: bool) {
+        {
+            let mut settings = self.settings.borrow_mut();
+            settings.gpu = enabled;
+            settings.save();
+        }
+        self.viewer.set_gpu(enabled);
+        if std::env::var_os("MARKDOWN_EASY_DEBUG").is_some() {
+            eprintln!(
+                "[gpu] Beschleunigung {}",
+                if enabled {
+                    "an"
+                } else {
+                    "aus (GTK-Renderer erst nach Neustart)"
+                }
+            );
         }
     }
 
@@ -1055,9 +1072,10 @@ impl Editor {
         let s = self.clone();
         glib::timeout_add_local_once(Duration::from_millis(16), move || {
             s.preview_pending.set(false);
-            // Status und Vorschau teilen sich einen Takt (max. 60x/s statt pro Tastendruck).
-            s.update_status();
+            // Erst rendern (baut ggf. das Backend), dann den Status aktualisieren –
+            // sonst steht dort noch der Zustand vor dem Aufbau.
             s.refresh_preview();
+            s.update_status();
         });
     }
 
@@ -1222,39 +1240,43 @@ impl Editor {
             list.remove(&child);
         }
 
-        // Zoom: −  100 %  +  (bleibt im Menü offen, damit man mehrfach klicken kann)
+        // Zoom
+        list.append(&menu_caption("Zoom"));
         let zoom_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         zoom_row.add_css_class("linked");
         zoom_row.set_halign(gtk::Align::Center);
-        zoom_row.set_margin_bottom(8);
 
         let zoom_out = gtk::Button::builder()
             .icon_name("zoom-out-symbolic")
             .tooltip_text("Kleiner (Ctrl+-)")
+            .width_request(46)
             .build();
         zoom_out.set_action_name(Some("win.zoom-out"));
 
         let zoom_button = gtk::Button::builder()
             .label(format!("{} %", self.zoom.percent()))
             .tooltip_text("Zoom zurücksetzen (Ctrl+0)")
+            .width_request(78)
             .build();
         zoom_button.set_action_name(Some("win.zoom-reset"));
 
         let zoom_in = gtk::Button::builder()
             .icon_name("zoom-in-symbolic")
             .tooltip_text("Größer (Ctrl++)")
+            .width_request(46)
             .build();
         zoom_in.set_action_name(Some("win.zoom-in"));
 
         zoom_row.append(&zoom_out);
         zoom_row.append(&zoom_button);
         zoom_row.append(&zoom_in);
-        list.append(&zoom_row);
         *self.zoom_button.borrow_mut() = zoom_button;
+        list.append(&zoom_row);
 
+        // Design
+        list.append(&menu_caption("Design"));
         let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         theme_row.add_css_class("linked");
-        theme_row.add_css_class("theme-switcher");
         theme_row.set_halign(gtk::Align::Center);
         let mut theme_buttons: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
         for mode in ThemeMode::ALL {
@@ -1262,7 +1284,7 @@ impl Editor {
                 .icon_name(mode.icon())
                 .tooltip_text(mode.label())
                 .active(mode == self.theme_mode.get())
-                .width_request(48)
+                .width_request(46)
                 .build();
             if let Some(first) = theme_buttons.first() {
                 button.set_group(Some(first));
@@ -1279,6 +1301,21 @@ impl Editor {
         list.append(&theme_row);
         *self.theme_buttons.borrow_mut() = theme_buttons;
 
+        // Darstellung
+        list.append(&menu_caption("Darstellung"));
+        let gpu = gtk::CheckButton::builder()
+            .label("GPU-Beschleunigung")
+            .active(self.settings.borrow().gpu)
+            .tooltip_text("WebKit sofort wirksam, GTK-Renderer nach dem Neustart")
+            .build();
+        gpu.set_margin_start(6);
+        gpu.set_margin_bottom(6);
+        {
+            let s = self.clone();
+            gpu.connect_toggled(move |button| s.set_gpu(button.is_active()));
+        }
+        list.append(&gpu);
+
         let groups: [&[(&str, &str, &str)]; 3] = [
             &[
                 ("Neu", "Ctrl+N", "new"),
@@ -1291,7 +1328,6 @@ impl Editor {
                 ("Ersetzen…", "Ctrl+H", "find-replace"),
             ],
             &[
-                ("Zoom zurücksetzen", "Ctrl+0", "zoom-reset"),
                 ("Vollbild", "F11", "toggle-focus"),
                 ("Beenden", "Ctrl+Q", "quit"),
             ],
@@ -1341,9 +1377,8 @@ impl Editor {
             return;
         }
         if self.buffer.char_count() as usize > PREVIEW_LIMIT_CHARS {
-            self.viewer.set_notice(
-                "Vorschau für sehr große Dokumente deaktiviert (über 1,5 Mio. Zeichen).",
-            );
+            self.viewer
+                .set_notice("Vorschau für sehr große Dokumente deaktiviert (über 3 Mio. Zeichen).");
             return;
         }
         self.viewer.fit_width();
@@ -1378,8 +1413,14 @@ impl Editor {
         let lines = self.buffer.line_count();
         let chars = self.buffer.char_count();
         let zoom = self.zoom.percent();
-        self.status_stats
-            .set_text(&format!("{lines} Zeilen · {chars} Zeichen · {zoom} %"));
+        let backend = if self.viewer.used_fallback() {
+            "WebKit (großes Dokument)".to_string()
+        } else {
+            self.viewer.backend_name().to_string()
+        };
+        self.status_stats.set_text(&format!(
+            "{lines} Zeilen · {chars} Zeichen · {zoom} % · {backend}"
+        ));
         self.zoom_button.borrow().set_label(&format!("{zoom} %"));
     }
 
@@ -1449,6 +1490,14 @@ fn mark_recent(path: &Path) {
     let file = gio::File::for_path(path);
     let uri = file.uri();
     gtk::RecentManager::default().add_item(uri.as_str());
+}
+
+fn menu_caption(text: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(text));
+    label.add_css_class("menu-caption");
+    label.set_xalign(0.0);
+    label.set_margin_start(6);
+    label
 }
 
 fn menu_separator() -> gtk::Separator {

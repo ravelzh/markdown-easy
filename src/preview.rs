@@ -18,7 +18,7 @@ use pulldown_cmark::{
 use crate::theme;
 
 /// Ab dieser Größe wird die Live-Vorschau abgeschaltet (Parsing wäre teurer als der Nutzen).
-pub const PREVIEW_LIMIT_CHARS: usize = 1_500_000;
+pub const PREVIEW_LIMIT_CHARS: usize = 3_000_000;
 
 /// Maximale Textbreite der Vorschau in Pixeln (≈ 47 Zeichen bei 16 px).
 const CONTENT_WIDTH: i32 = 760;
@@ -954,19 +954,6 @@ impl Preview {
             .inline_code
             .set_background(Some(code_background.as_str()));
         self.tags.link.set_foreground(Some(link));
-    }
-
-    /// Hinweistext (z. B. wenn die Vorschau für große Dateien abgeschaltet ist).
-    pub fn set_notice(&self, text: &str) {
-        self.patch(vec![Line {
-            start: 0,
-            text: text.to_string(),
-            block: Block::Quote,
-            runs: Vec::new(),
-            level: 0,
-            edge: 0,
-            continuation: false,
-        }]);
     }
 
     /// Minimaler Puffer-Patch: Präfix und Suffix bleiben, nur das Delta wird ersetzt.

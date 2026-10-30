@@ -143,6 +143,8 @@ pub struct Settings {
     pub view: ViewMode,
     pub theme: ThemeMode,
     pub renderer: Renderer,
+    /// GPU-Beschleunigung (GTK-Renderer und WebKit).
+    pub gpu: bool,
     pub width: i32,
     pub height: i32,
     pub paned: i32,
@@ -159,6 +161,7 @@ impl Settings {
             view: ViewMode::Viewer,
             theme: ThemeMode::System,
             renderer: Renderer::Web,
+            gpu: true,
             width: 1180,
             height: 820,
             paned: 620,
@@ -206,6 +209,10 @@ impl Settings {
             .get("renderer")
             .and_then(Renderer::parse)
             .unwrap_or(settings.renderer);
+        settings.gpu = settings
+            .get("gpu")
+            .map(|value| matches!(value, "1" | "true" | "yes" | "on"))
+            .unwrap_or(settings.gpu);
         settings.width = settings
             .get_i32("width")
             .unwrap_or(settings.width)
@@ -223,6 +230,7 @@ impl Settings {
         self.store("view", self.view.as_str().to_string());
         self.store("theme", self.theme.as_str().to_string());
         self.store("renderer", self.renderer.as_str().to_string());
+        self.store("gpu", if self.gpu { "1" } else { "0" }.to_string());
         self.store("width", self.width.to_string());
         self.store("height", self.height.to_string());
         self.store("paned", self.paned.to_string());
