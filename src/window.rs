@@ -32,6 +32,16 @@ pub struct Editor {
     preview: Preview,
     mode_buttons: Vec<gtk::ToggleButton>,
     theme_button: gtk::MenuButton,
+    search_bar: gtk::Box,
+    replace_row: gtk::Box,
+    search_entry: gtk::SearchEntry,
+    replace_entry: gtk::Entry,
+    search_toggle: gtk::ToggleButton,
+    match_label: gtk::Label,
+    open_popover: gtk::Popover,
+    open_list: gtk::Box,
+    search_settings: sourceview5::SearchSettings,
+    search_context: sourceview5::SearchContext,
     paned: gtk::Paned,
     zoom: Zoom,
     settings: RefCell<Settings>,
@@ -111,26 +121,114 @@ impl Editor {
             .build();
         paned.set_position(settings.paned);
 
-        // --- Kopfleiste ------------------------------------------------------
-        let header = gtk::HeaderBar::new();
+        // --- Suche und Ersetzen ----------------------------------------------
+        let search_settings = sourceview5::SearchSettings::new();
+        search_settings.set_wrap_around(true);
+        let search_context = sourceview5::SearchContext::new(&buffer, Some(&search_settings));
+        search_context.set_highlight(true);
 
-        let open_button = gtk::Button::builder()
-            .icon_name("document-open-symbolic")
-            .tooltip_text("Öffnen (Ctrl+O)")
+        let search_entry = gtk::SearchEntry::builder()
+            .placeholder_text("Suchen…")
+            .width_chars(28)
+            .hexpand(true)
             .build();
-        open_button.set_action_name(Some("win.open"));
 
+        let match_label = gtk::Label::new(None);
+        match_label.add_css_class("match-count");
+
+        let prev_button = gtk::Button::builder()
+            .icon_name("go-up-symbolic")
+            .tooltip_text("Vorheriger Treffer")
+            .build();
+        prev_button.set_action_name(Some("win.search-prev"));
+
+        let next_button = gtk::Button::builder()
+            .icon_name("go-down-symbolic")
+            .tooltip_text("Nächster Treffer")
+            .build();
+        next_button.set_action_name(Some("win.search-next"));
+
+        let close_button = gtk::Button::builder()
+            .icon_name("window-close-symbolic")
+            .tooltip_text("Suche schließen (Esc)")
+            .build();
+        close_button.set_action_name(Some("win.search-close"));
+
+        let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        search_row.append(&search_entry);
+        search_row.append(&match_label);
+        search_row.append(&prev_button);
+        search_row.append(&next_button);
+        search_row.append(&close_button);
+
+        let replace_entry = gtk::Entry::builder()
+            .placeholder_text("Ersetzen…")
+            .hexpand(true)
+            .build();
+        let replace_button = gtk::Button::with_label("Ersetzen");
+        replace_button.set_action_name(Some("win.replace"));
+        let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        replace_row.append(&replace_entry);
+        replace_row.append(&replace_button);
+        replace_row.set_visible(false);
+
+        let search_bar = gtk::Box::new(gtk::Orientation::Vertical, 4);
+        search_bar.add_css_class("search-bar");
+        search_bar.set_visible(false);
+        search_bar.append(&search_row);
+        search_bar.append(&replace_row);
+
+        // --- Kopfleiste (flach, an Apostrophe angelehnt) ---------------------
+        let header = gtk::HeaderBar::new();
+        header.add_css_class("flat");
+
+        let new_button = gtk::Button::builder()
+            .icon_name("document-new-symbolic")
+            .tooltip_text("Neues Dokument (Ctrl+N)")
+            .build();
+        new_button.set_action_name(Some("win.new"));
+        header.pack_start(&new_button);
+
+        // Öffnen mit Zuletzt-Liste
+        let open_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        open_list.set_margin_top(8);
+        open_list.set_margin_bottom(8);
+        open_list.set_margin_start(8);
+        open_list.set_margin_end(8);
+        let open_popover = gtk::Popover::new();
+        open_popover.set_child(Some(&open_list));
+        let open_button = gtk::MenuButton::builder()
+            .label("Öffnen")
+            .tooltip_text("Öffnen (Ctrl+O)")
+            .always_show_arrow(true)
+            .popover(&open_popover)
+            .build();
+        header.pack_start(&open_button);
+
+        // Speichern + Speichern unter
         let save_button = gtk::Button::builder()
-            .icon_name("document-save-symbolic")
+            .label("Speichern")
             .tooltip_text("Speichern (Ctrl+S)")
             .build();
         save_button.set_action_name(Some("win.save"));
 
-        header.pack_start(&open_button);
-        header.pack_start(&save_button);
+        let save_as_model = gio::Menu::new();
+        save_as_model.append(Some("Speichern unter…"), Some("win.save-as"));
+        let save_as_button = gtk::MenuButton::builder()
+            .icon_name("pan-down-symbolic")
+            .tooltip_text("Speichern unter…")
+            .menu_model(&save_as_model)
+            .build();
+
+        let save_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        save_box.add_css_class("linked");
+        save_box.append(&save_button);
+        save_box.append(&save_as_button);
+        header.pack_start(&save_box);
 
         let title = gtk::Label::new(Some("Unbenannt.md"));
         title.add_css_class("doc-title");
+        title.set_ellipsize(pango::EllipsizeMode::Middle);
         header.set_title_widget(Some(&title));
 
         // Umschalter: Editor / Beide / Ansicht
@@ -184,6 +282,8 @@ impl Editor {
         menu.append(Some("Speichern"), Some("win.save"));
         menu.append(Some("Speichern unter…"), Some("win.save-as"));
         menu.append_submenu(Some("Ansicht"), &view_menu);
+        menu.append(Some("Suchen…"), Some("win.find"));
+        menu.append(Some("Ersetzen…"), Some("win.find-replace"));
         menu.append(Some("Zoom zurücksetzen"), Some("win.zoom-reset"));
         menu.append(Some("Vollbild"), Some("win.toggle-focus"));
         menu.append(Some("Beenden"), Some("win.quit"));
@@ -194,8 +294,14 @@ impl Editor {
             .menu_model(&menu)
             .build();
 
+        let search_toggle = gtk::ToggleButton::builder()
+            .icon_name("system-search-symbolic")
+            .tooltip_text("Suchen und Ersetzen (Ctrl+F)")
+            .build();
+
         header.pack_end(&menu_button);
         header.pack_end(&theme_button);
+        header.pack_end(&search_toggle);
         header.pack_end(&mode_box);
         // --- Statusleiste ----------------------------------------------------
         let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -213,6 +319,7 @@ impl Editor {
         statusbar.append(&status_stats);
 
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&search_bar);
         root.append(&paned);
         root.append(&statusbar);
 
@@ -252,6 +359,16 @@ impl Editor {
             preview,
             mode_buttons,
             theme_button,
+            search_bar,
+            replace_row,
+            search_entry,
+            replace_entry,
+            search_toggle,
+            match_label,
+            open_popover,
+            open_list,
+            search_settings,
+            search_context,
             paned,
             zoom,
             settings: RefCell::new(settings),
@@ -409,6 +526,34 @@ impl Editor {
         }
         self.window.add_action(&action);
 
+        for (name, with_replace) in [("find", false), ("find-replace", true)] {
+            let action = gio::SimpleAction::new(name, None);
+            let s = self.clone();
+            action.connect_activate(move |_, _| s.show_search(with_replace));
+            self.window.add_action(&action);
+        }
+
+        for (name, forward) in [("search-next", true), ("search-prev", false)] {
+            let action = gio::SimpleAction::new(name, None);
+            let s = self.clone();
+            action.connect_activate(move |_, _| s.find_step(forward));
+            self.window.add_action(&action);
+        }
+
+        let action = gio::SimpleAction::new("search-close", None);
+        {
+            let s = self.clone();
+            action.connect_activate(move |_, _| s.hide_search());
+        }
+        self.window.add_action(&action);
+
+        let action = gio::SimpleAction::new("replace", None);
+        {
+            let s = self.clone();
+            action.connect_activate(move |_, _| s.replace_current());
+        }
+        self.window.add_action(&action);
+
         let action = gio::SimpleAction::new("toggle-focus", None);
         {
             let s = self.clone();
@@ -463,6 +608,42 @@ impl Editor {
         self.wire_zoom_wheel(&self.view);
         self.wire_zoom_wheel(self.preview.widget());
         self.wire_close();
+
+        // Suche
+        let s = self.clone();
+        self.search_toggle.connect_toggled(move |button| {
+            if button.is_active() {
+                s.show_search(false);
+            } else {
+                s.hide_search();
+            }
+        });
+
+        let s = self.clone();
+        self.search_entry
+            .connect_search_changed(move |_| s.apply_search_text());
+
+        let s = self.clone();
+        self.search_entry
+            .connect_activate(move |_| s.find_step(true));
+
+        let s = self.clone();
+        self.search_entry
+            .connect_stop_search(move |_| s.hide_search());
+
+        let s = self.clone();
+        self.replace_entry
+            .connect_activate(move |_| s.replace_current());
+
+        // Trefferzahl wird asynchron berechnet: Property-Änderung nachziehen.
+        let s = self.clone();
+        self.search_context
+            .connect_occurrences_count_notify(move |_| s.update_match_label());
+
+        // „Öffnen“-Popover: Zuletzt-Liste bei jedem Öffnen neu aufbauen.
+        let s = self.clone();
+        self.open_popover
+            .connect_show(move |_| s.refresh_open_popover());
 
         // Theme-Wechsel zur Laufzeit übernehmen (hell <-> dunkel, Theme-Editor).
         let s = self.clone();
@@ -711,6 +892,7 @@ impl Editor {
             move |result| match result {
                 Ok(text) => {
                     s.set_text(&text);
+                    mark_recent(&path);
                     s.doc.borrow_mut().path = Some(path.clone());
                     s.update_title();
                     s.update_status();
@@ -795,6 +977,7 @@ impl Editor {
             move || write_atomic(&target, &data),
             move |result| match result {
                 Ok(()) => {
+                    mark_recent(&path);
                     s.doc.borrow_mut().path = Some(path.clone());
                     s.buffer.set_modified(false);
                     s.update_title();
@@ -831,6 +1014,159 @@ impl Editor {
             s.preview_pending.set(false);
             s.refresh_preview();
         });
+    }
+
+    // ----------------------------------------------------- Suchen & Ersetzen
+
+    fn show_search(self: &Rc<Self>, with_replace: bool) {
+        // Im reinen Ansichtsmodus gibt es keinen Quelltext zum Durchsuchen.
+        if !self.mode.get().shows_editor() {
+            self.set_view_mode(ViewMode::Split, false);
+        }
+        self.search_bar.set_visible(true);
+        self.replace_row.set_visible(with_replace);
+        if !self.search_toggle.is_active() {
+            self.search_toggle.set_active(true);
+        }
+        self.search_entry.grab_focus();
+
+        if self.search_entry.text().is_empty() {
+            // Markierung als Suchbegriff übernehmen, wenn sie einzeilig ist.
+            let selection = self
+                .buffer
+                .selection_bounds()
+                .map(|(start, end)| self.buffer.text(&start, &end, true).to_string());
+            if let Some(selection) = selection.filter(|value| !value.contains('\n')) {
+                self.search_entry.set_text(&selection);
+            }
+        }
+        self.apply_search_text();
+    }
+
+    fn hide_search(&self) {
+        self.search_bar.set_visible(false);
+        if self.search_toggle.is_active() {
+            self.search_toggle.set_active(false);
+        }
+        self.search_settings.set_search_text(Some(""));
+        self.match_label.set_text("");
+        self.view.grab_focus();
+    }
+
+    fn apply_search_text(&self) {
+        let text = self.search_entry.text().to_string();
+        self.search_settings.set_search_text(Some(text.as_str()));
+        self.update_match_label();
+        if !text.is_empty() {
+            self.find_step(true);
+        }
+    }
+
+    fn update_match_label(&self) {
+        let text = self
+            .search_settings
+            .search_text()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        let label = if text.is_empty() {
+            String::new()
+        } else {
+            match self.search_context.occurrences_count() {
+                count if count < 0 => String::new(),
+                0 => "keine Treffer".to_string(),
+                1 => "1 Treffer".to_string(),
+                count => format!("{count} Treffer"),
+            }
+        };
+        self.match_label.set_text(&label);
+    }
+
+    fn find_step(&self, forward: bool) {
+        let text = self
+            .search_settings
+            .search_text()
+            .map(|value| value.to_string())
+            .unwrap_or_default();
+        if text.is_empty() {
+            return;
+        }
+        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
+        let found = if forward {
+            self.search_context.forward(&cursor)
+        } else {
+            self.search_context.backward(&cursor)
+        };
+        if let Some((start, end, _wrapped)) = found {
+            self.buffer.select_range(&start, &end);
+            let mut start = start;
+            self.view.scroll_to_iter(&mut start, 0.15, false, 0.0, 0.0);
+        }
+    }
+
+    fn replace_current(&self) {
+        let Some((start, end)) = self.buffer.selection_bounds() else {
+            self.find_step(true);
+            return;
+        };
+        let (mut start, mut end) = (start, end);
+        let replacement = self.replace_entry.text().to_string();
+        if self
+            .search_context
+            .replace(&mut start, &mut end, &replacement)
+            .is_ok()
+        {
+            self.buffer.select_range(&start, &end);
+            self.update_match_label();
+            self.find_step(true);
+        }
+    }
+
+    // ------------------------------------------------------ Zuletzt geöffnet
+
+    fn refresh_open_popover(self: &Rc<Self>) {
+        while let Some(child) = self.open_list.first_child() {
+            self.open_list.remove(&child);
+        }
+
+        let open_item = gtk::Button::builder()
+            .label("Datei öffnen…")
+            .has_frame(false)
+            .halign(gtk::Align::Start)
+            .build();
+        open_item.set_action_name(Some("win.open"));
+        {
+            let popover = self.open_popover.clone();
+            open_item.connect_clicked(move |_| popover.popdown());
+        }
+        self.open_list.append(&open_item);
+
+        let recents = recent_files(8);
+        if recents.is_empty() {
+            return;
+        }
+
+        self.open_list
+            .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let heading = gtk::Label::new(Some("Zuletzt geöffnet"));
+        heading.add_css_class("recents-heading");
+        heading.set_xalign(0.0);
+        self.open_list.append(&heading);
+
+        for (name, path) in recents {
+            let button = gtk::Button::builder()
+                .label(&name)
+                .has_frame(false)
+                .halign(gtk::Align::Start)
+                .tooltip_text(path.display().to_string())
+                .build();
+            let s = self.clone();
+            let popover = self.open_popover.clone();
+            button.connect_clicked(move |_| {
+                popover.popdown();
+                s.load_path(path.clone());
+            });
+            self.open_list.append(&button);
+        }
     }
 
     fn refresh_preview(&self) {
@@ -905,6 +1241,34 @@ impl Editor {
 }
 
 // ------------------------------------------------------------- Hilfsfunktionen
+
+/// Zuletzt geöffnete Markdown-Dateien aus dem systemweiten Recent-Manager.
+fn recent_files(limit: usize) -> Vec<(String, PathBuf)> {
+    let manager = gtk::RecentManager::default();
+    manager
+        .items()
+        .into_iter()
+        .filter(|info| info.exists())
+        .filter(|info| {
+            let uri = info.uri().to_lowercase();
+            [".md", ".markdown", ".mdown", ".txt"]
+                .iter()
+                .any(|extension| uri.ends_with(extension))
+        })
+        .filter_map(|info| {
+            let file = gio::File::for_uri(&info.uri());
+            let path = file.path()?;
+            Some((info.display_name().to_string(), path))
+        })
+        .take(limit)
+        .collect()
+}
+
+fn mark_recent(path: &Path) {
+    let file = gio::File::for_path(path);
+    let uri = file.uri();
+    gtk::RecentManager::default().add_item(uri.as_str());
+}
 
 /// Menüeintrag mit Aktion und Zielwert als Attribute – nicht über die
 /// `action::ziel`-Kurzschreibweise, damit kein GVariant-Text geparst wird.

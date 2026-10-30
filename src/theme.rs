@@ -18,6 +18,19 @@ pub const APP_CSS: &str = r#"
 .doc-title {
   font-weight: 600;
 }
+.search-bar {
+  padding: 6px 10px;
+  border-bottom: 1px solid alpha(currentColor, 0.10);
+}
+.match-count {
+  font-size: 90%;
+  opacity: 0.7;
+}
+.recents-heading {
+  font-size: 85%;
+  opacity: 0.6;
+  padding: 4px 8px 2px 8px;
+}
 .preview-pane text {
   background-color: alpha(currentColor, 0.0);
 }

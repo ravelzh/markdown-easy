@@ -16,7 +16,12 @@ Das Skript installiert bei Bedarf `libgtk-4-dev` und `libgtksourceview-5-dev`
 (sudo-Passwort), baut mit `cargo build --release` und legt ab:
 
 - `~/.local/bin/markdown-easy`
-- `~/.local/share/applications/org.ravel.MarkdownEasy.desktop` (Startmenü: „Markdown Easy")
+- `/usr/share/applications/org.ravel.MarkdownEasy.desktop` (Startmenü „Büro" → „Markdown Easy")
+
+Der Startmenü-Eintrag landet bewusst systemweit: das Cinnamon-Menü auf Mint 22.3
+indexiert `~/.local/share/applications` nicht zuverlässig. Und er enthält **kein
+`TryExec`** — Mint blendet Einträge aus, deren `TryExec`-Prüfung es nicht auflösen
+kann (beides hier reproduziert und verifiziert).
 
 Ohne Skript: `cargo build --release && ./target/release/markdown-easy datei.md`.
 
@@ -46,8 +51,11 @@ und **Ansicht**; `F9` schaltet durch, `Ctrl+1` / `Ctrl+2` / `Ctrl+3` wählen dir
 Die Wahl wird gespeichert. Ein leeres Dokument (Start ohne Datei, `Ctrl+N`)
 beginnt immer im Editor — in der Vorschau gäbe es nichts zu tippen.
 
-Rechts daneben steht der Design-Knopf: **System**, **Hell** oder **Dunkel**.
-„System" folgt dem Theme, „Hell"/„Dunkel" erzwingen die Variante (über
+Die Kopfleiste ist flach gehalten und folgt dem Aufbau von Apostrophe:
+links Neu, Öffnen (mit Zuletzt-Liste aus dem systemweiten Recent-Manager)
+und Speichern, rechts Ansicht, Suche, Design und Menü.
+
+Rechts daneben steht der Design-Knopf: **System**, **Hell** oder **Dunkel**.„System" folgt dem Theme, „Hell"/„Dunkel" erzwingen die Variante (über
 `gtk-application-prefer-dark-theme`). Bringt das System-Theme die gewünschte
 Variante nicht mit (RavelOS-HUD-Phosphor existiert nur dunkel), wird im Idle
 geprüft und auf `Mint-Y` / `Mint-Y-Dark` (bzw. `Adwaita` / `Adwaita-dark`)
@@ -123,6 +131,9 @@ docker run --rm -v "$PWD":/src:ro -w /work markdown-dev bash -c 'cp -r /src/. /w
 | `F9` | Ansicht durchschalten (Editor → Beide → Ansicht) |
 | `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Ansicht direkt: Editor / Beide / Ansicht |
 | `Ctrl+T` | Design durchschalten: System → Dunkel → Hell |
+| `Ctrl+F` / `Ctrl+H` | Suchen / Ersetzen (Trefferzahl, vor/zurück) |
+| `Ctrl+G` / `Ctrl+Shift+G` | Nächster / vorheriger Treffer |
+| `Esc` | Suche schließen |
 | `F11` | Vollbild |
 | `Ctrl+Q` | Beenden (mit Rückfrage bei Änderungen) |
 
@@ -133,14 +144,14 @@ Schema-Erkennung nach stderr.
 
 - Tabellen: Zellen als Text mit `│`-Trennern, keine Spaltenbreiten.
 - Bilder werden als `[Bild]` markiert, nicht angezeigt.
-- Keine Suche, kein Ersetzen.
+- Kein Regex, keine Groß-/Kleinschreibung-Umschaltung, kein „Alle ersetzen".
 - Scroll-Gleichlauf ist anteilig (Faktor), nicht zeilengenau.
 - Änderungen durch fremde Programme werden nicht erkannt.
 - Nur lokale Pfade (kein `gvfs`-URI ohne FUSE-Mount).
 
 ## Roadmap (nach Nutzen/Aufwand)
 
-1. Suchen/Ersetzen über `GtkSourceSearchContext` (inkrementell, C-seitig).
+1. „Alle ersetzen", Regex und Groß-/Kleinschreibung in der Suchleiste.
 2. „Speichern und schließen" im Änderungsdialog.
 3. Drag & Drop von Dateien aufs Fenster.
 4. Bilder und Tabellen nativ: `GtkTextChildAnchor` + `GtkPicture`/`GtkGrid`.
