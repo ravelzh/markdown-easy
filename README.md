@@ -111,14 +111,22 @@ Diese Werte sind übernommen:
 | Satzbreite | `max-width: 980px; margin: auto` | 760 px Textspalte, zentriert |
 | h1 … h6 | 2 / 1.5 / 1.25 / 1 / .875 / .85 em | identisch |
 | Trennlinie unter h1/h2 | `border-bottom` | Linie aus `─`, Breite per Pango gemessen |
+| Zitat | 4 px Rahmen links | Balken `▎` + Einzug, gedämpfte Farbe |
+| Schriftgewicht | 600 (GitHub-CSS) | 600 für fett und Überschriften |
 | Absatzabstand | `margin-bottom: .625em` | 10 px |
 | Listen | Einzug 2em, hängend | 28 px pro Ebene, `indent -16`, Zeichen • ◦ ▪ |
 | Zitat | 1em Rand + Balken | 20 px pro Ebene + `│`-Balken |
 | Codeblock | `.85em`, `pre` mit 1em Innenabstand | `.85em`, 16 px Einzug, Hintergrund |
-| Tabelle | echte Tabelle mit Zellrahmen | Rahmen aus Boxzeichen, Spalten ausgerichtet |
+| Tabelle | echte Tabelle mit Zellrahmen | Rahmen aus Boxzeichen, Monospace, Spalten ausgerichtet |
 
-Kosten: der Renderer rechnet Listenebenen und Tabellenspalten mit — 4,9 ms statt
-4,5 ms bei 684 KB (Benchmark: `bench_render`).
+Kosten: der Renderer rechnet Listenebenen, Tabellenspalten und Überschriftenlinien
+mit — 4,9 ms bei 684 KB, 12,1 ms bei 1,8 MB (Benchmark: `bench_render`).
+
+Zwei Fallstricke, die dabei Zeit gekostet haben und im Code kommentiert sind:
+`scale` und `family` im **selben** `GtkTextTag` führen dazu, dass Pango die
+Schriftfamilie verwirft (Tabellen wurden proportional und liefen aus dem Rahmen);
+und `GtkTextTag`-Maße sind absolut, deshalb rechnet `Tags::set_column` alle
+Einzüge bei jeder Größenänderung nach.
 
 Was fehlt und warum: **echte Linien** (Trennlinie unter h1/h2, Zellrahmen,
 Zitatbalken als Linie) kann `GtkTextTag` nicht zeichnen — das bräuchte
@@ -163,8 +171,8 @@ Start automatisch auf `view=editor` bzw. `view=split` migriert.
 | Kennzahl | Wert |
 |---|---|
 | Vorschau-Render, 0,4 KB | 0,008 ms |
-| Vorschau-Render, 684 KB | 4,5 ms (154 MB/s) |
-| Vorschau-Render, 1,8 MB | 10,7 ms (172 MB/s) |
+| Vorschau-Render, 684 KB | 4,9 ms (143 MB/s) |
+| Vorschau-Render, 1,8 MB | 12,1 ms (152 MB/s) |
 | Start bis Fenster sichtbar | 385 ms (3 Läufe: 374–398 ms) |
 | RSS leeres Dokument | 155 MB |
 | RSS 1,8-MB-Dokument | 167 MB |

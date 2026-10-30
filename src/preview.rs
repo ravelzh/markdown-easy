@@ -214,7 +214,7 @@ impl Renderer {
         let mut text = String::new();
         if self.quote > 0 {
             // Feiner Balken als Ersatz für den Rahmen, den CSS setzen könnte.
-            text.push_str("│ ");
+            text.push_str("▎ ");
         }
         let had_marker = self.marker.is_some();
         if let Some(marker) = self.marker.take() {
@@ -625,22 +625,23 @@ impl Tags {
         Tags {
             // Zeilenabstand 1.5 wie im GitHub-CSS: 7 px Zusatz bei 16 px Grundschrift.
             para: mk(buffer, "para", |tag| {
-                tag.pixels_below_lines(10).pixels_inside_wrap(7)
+                tag.pixels_below_lines(12).pixels_inside_wrap(7)
             }),
-            h1: heading(buffer, "h1", 2.00, 18, 4),
-            h2: heading(buffer, "h2", 1.50, 16, 4),
-            h3: heading(buffer, "h3", 1.25, 18, 8),
-            h4: heading(buffer, "h4", 1.10, 16, 6),
+            h1: heading(buffer, "h1", 2.00, 24, 4),
+            h2: heading(buffer, "h2", 1.50, 22, 4),
+            h3: heading(buffer, "h3", 1.25, 20, 8),
+            h4: heading(buffer, "h4", 1.10, 18, 6),
             h5: heading(buffer, "h5", 1.00, 14, 6),
             h6: mk(buffer, "h6", |tag| {
                 tag.scale(0.85)
-                    .weight(700)
+                    .weight(600)
                     .pixels_above_lines(14)
                     .pixels_below_lines(6)
             }),
             quote: mk(buffer, "quote", |tag| {
                 tag.foreground(dim.as_str())
-                    .pixels_below_lines(8)
+                    .pixels_above_lines(14)
+                    .pixels_below_lines(12)
                     .pixels_inside_wrap(4)
             }),
             code: mk(buffer, "code", |tag| {
@@ -653,7 +654,7 @@ impl Tags {
             }),
             code_first: mk(buffer, "code-first", |tag| tag.pixels_above_lines(12)),
             code_last: mk(buffer, "code-last", |tag| tag.pixels_below_lines(12)),
-            item: mk(buffer, "item", |tag| tag.pixels_below_lines(4)),
+            item: mk(buffer, "item", |tag| tag.pixels_below_lines(6)),
             rule: mk(buffer, "rule", |tag| {
                 tag.foreground(faint.as_str())
                     .pixels_above_lines(16)
@@ -663,17 +664,15 @@ impl Tags {
                 // Kein scale(): die Anzahl der ─ wird bei 100 % gemessen und muss
                 // die Satzbreite exakt füllen.
                 tag.foreground(faint.as_str())
-                    .pixels_above_lines(4)
-                    .pixels_below_lines(12)
+                    .pixels_above_lines(6)
+                    .pixels_below_lines(16)
             }),
             table_head: mk(buffer, "table-head", |tag| {
-                tag.family("monospace")
-                    .scale(0.85)
-                    .weight(700)
-                    .pixels_below_lines(2)
+                // Achtung: scale + family im selben Tag -> Pango verwirft die Familie.
+                tag.family("monospace").weight(600).pixels_below_lines(2)
             }),
             table_row: mk(buffer, "table-row", |tag| {
-                tag.family("monospace").scale(0.85).pixels_below_lines(2)
+                tag.family("monospace").pixels_below_lines(2)
             }),
             li: [
                 mk(buffer, "li-1", |tag| tag.left_margin(28).indent(-16)),
@@ -692,7 +691,7 @@ impl Tags {
                 mk(buffer, "quote-2", |tag| tag.left_margin(40)),
                 mk(buffer, "quote-3", |tag| tag.left_margin(60)),
             ],
-            bold: mk(buffer, "bold", |tag| tag.weight(700)),
+            bold: mk(buffer, "bold", |tag| tag.weight(600)),
             italic: mk(buffer, "italic", |tag| tag.style(pango::Style::Italic)),
             strike: mk(buffer, "strike", |tag| tag.strikethrough(true)),
             inline_code: mk(buffer, "inline-code", |tag| {
@@ -771,7 +770,7 @@ fn heading(
 ) -> gtk::TextTag {
     mk(buffer, name, |tag| {
         tag.scale(scale)
-            .weight(700)
+            .weight(600)
             .pixels_above_lines(above)
             .pixels_below_lines(below)
     })
