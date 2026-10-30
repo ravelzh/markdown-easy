@@ -11,7 +11,9 @@ use std::cell::RefCell;
 
 use gtk::pango;
 use gtk::prelude::*;
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, BlockQuoteKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+};
 
 use crate::theme;
 
@@ -40,6 +42,7 @@ pub enum Block {
     Code,
     Item,
     Rule,
+    HeadingRule,
     TableHead,
     TableRow,
 }
@@ -60,6 +63,10 @@ pub struct Line {
     pub runs: Vec<Run>,
     /// Listen- bzw. Zitat-Ebene (für Einzüge).
     pub level: u8,
+    /// 1 = erste Zeile eines Codeblocks, 2 = letzte (für Blockabstände).
+    pub edge: u8,
+    /// Absatz innerhalb eines Listeneintrags ohne eigenes Aufzählungszeichen.
+    pub continuation: bool,
 }
 
 struct Cell {
@@ -94,6 +101,10 @@ struct Renderer {
     in_table: bool,
     table_rows: Vec<(bool, Vec<Cell>)>,
     row: Vec<Cell>,
+    table_alignments: Vec<Alignment>,
+    in_metadata: bool,
+    code_lines: usize,
+    rule_chars: usize,
     cell_text: String,
     cell_runs: Vec<Run>,
     cell_len: usize,
@@ -121,6 +132,10 @@ impl Renderer {
             in_table: false,
             table_rows: Vec::new(),
             row: Vec::new(),
+            table_alignments: Vec::new(),
+            in_metadata: false,
+            code_lines: 0,
+            rule_chars: 76,
             cell_text: String::new(),
             cell_runs: Vec::new(),
             cell_len: 0,
@@ -201,6 +216,7 @@ impl Renderer {
             // Feiner Balken als Ersatz für den Rahmen, den CSS setzen könnte.
             text.push_str("│ ");
         }
+        let had_marker = self.marker.is_some();
         if let Some(marker) = self.marker.take() {
             text.push_str(&marker);
         }
@@ -215,18 +231,34 @@ impl Renderer {
         }
         text.push_str(&self.cur);
 
-        self.push_line(text, self.block, runs, self.cur_level);
+        let continuation = self.block == Block::Item && !had_marker;
+        self.push_line(text, self.block, runs, self.cur_level, continuation);
     }
 
-    fn push_line(&mut self, text: String, block: Block, runs: Vec<Run>, level: u8) {
+    fn push_line(
+        &mut self,
+        text: String,
+        block: Block,
+        runs: Vec<Run>,
+        level: u8,
+        continuation: bool,
+    ) {
         let start = self.total;
         self.total = start + text.chars().count() + 1;
+        let edge = if block == Block::Code {
+            self.code_lines += 1;
+            if self.code_lines == 1 { 1 } else { 0 }
+        } else {
+            0
+        };
         self.lines.push(Line {
             start,
             text,
             block,
             runs,
             level,
+            edge,
+            continuation,
         });
         self.cur.clear();
         self.cur_len = 0;
@@ -245,36 +277,76 @@ impl Renderer {
             }
         }
 
-        for (header, cells) in rows {
-            let mut text = String::new();
-            let mut runs = Vec::new();
-            for (index, cell) in cells.iter().enumerate() {
+        let ruler = |left: &str, middle: &str, right: &str| -> String {
+            let mut line = String::from(left);
+            for (index, width) in widths.iter().enumerate() {
                 if index > 0 {
-                    text.push_str(" │ ");
+                    line.push_str(middle);
                 }
-                let offset = text.chars().count();
-                for run in &cell.runs {
-                    runs.push(Run {
-                        start: run.start + offset,
-                        end: run.end + offset,
-                        flags: run.flags,
-                    });
-                }
-                text.push_str(&cell.text);
-                if index + 1 < cells.len() {
-                    let pad = widths[index].saturating_sub(cell.text.chars().count());
-                    for _ in 0..pad {
-                        text.push(' ');
-                    }
+                for _ in 0..width + 2 {
+                    line.push('─');
                 }
             }
+            line.push_str(right);
+            line
+        };
+
+        let border = Block::TableRow;
+        self.push_line(ruler("┌", "┬", "┐"), border, Vec::new(), 0, false);
+
+        let total = rows.len();
+        for (index, (header, cells)) in rows.into_iter().enumerate() {
+            let mut text = String::from("│");
+            let mut runs = Vec::new();
+            for column in 0..columns {
+                text.push(' ');
+                let cell = cells.get(column);
+                let content = cell.map(|cell| cell.text.as_str()).unwrap_or("");
+                let length = content.chars().count();
+                let slack = widths[column].saturating_sub(length);
+                let (left, right) = match self
+                    .table_alignments
+                    .get(column)
+                    .copied()
+                    .unwrap_or(Alignment::None)
+                {
+                    Alignment::Right => (slack, 0),
+                    Alignment::Center => (slack / 2, slack - slack / 2),
+                    _ => (0, slack),
+                };
+                for _ in 0..left {
+                    text.push(' ');
+                }
+                let offset = text.chars().count();
+                if let Some(cell) = cell {
+                    for run in &cell.runs {
+                        runs.push(Run {
+                            start: run.start + offset,
+                            end: run.end + offset,
+                            flags: run.flags,
+                        });
+                    }
+                }
+                text.push_str(content);
+                for _ in 0..right {
+                    text.push(' ');
+                }
+                text.push_str(" │");
+            }
+
             let block = if header {
                 Block::TableHead
             } else {
                 Block::TableRow
             };
-            self.push_line(text, block, runs, 0);
+            self.push_line(text, block, runs, 0, false);
+
+            if header && index + 1 < total {
+                self.push_line(ruler("├", "┼", "┤"), border, Vec::new(), 0, false);
+            }
         }
+
+        self.push_line(ruler("└", "┴", "┘"), border, Vec::new(), 0, false);
     }
 
     fn start(&mut self, tag: Tag<'_>) {
@@ -283,6 +355,10 @@ impl Renderer {
                 if self.quote > 0 {
                     self.block = Block::Quote;
                     self.cur_level = (self.quote - 1).min(2) as u8;
+                } else if !self.lists.is_empty() {
+                    // Absatz im Listeneintrag: Einzug der Liste beibehalten.
+                    self.block = Block::Item;
+                    self.cur_level = self.list_level.saturating_sub(1).min(3) as u8;
                 } else {
                     self.block = Block::Para;
                     self.cur_level = 0;
@@ -298,11 +374,26 @@ impl Renderer {
                     HeadingLevel::H6 => Block::H6,
                 };
             }
-            Tag::BlockQuote(_) => self.quote += 1,
+            Tag::BlockQuote(kind) => {
+                self.quote += 1;
+                if let Some(kind) = kind {
+                    // GFM-Alerts ([!NOTE] …) kennen keine Farbflächen bei uns:
+                    // deshalb eine Beschriftung vor dem ersten Absatz.
+                    let label = match kind {
+                        BlockQuoteKind::Note => "ℹ Hinweis: ",
+                        BlockQuoteKind::Tip => "💡 Tipp: ",
+                        BlockQuoteKind::Important => "❗ Wichtig: ",
+                        BlockQuoteKind::Warning => "⚠ Warnung: ",
+                        BlockQuoteKind::Caution => "🛑 Achtung: ",
+                    };
+                    self.text(label, BOLD);
+                }
+            }
             Tag::CodeBlock(_) => {
                 self.end_line();
                 self.block = Block::Code;
                 self.cur_level = 0;
+                self.code_lines = 0;
             }
             Tag::List(start) => {
                 self.lists.push(ListCtx {
@@ -335,11 +426,20 @@ impl Renderer {
             Tag::Strong => self.bold += 1,
             Tag::Strikethrough => self.strike += 1,
             Tag::Link { .. } => self.link += 1,
-            Tag::Image { .. } => self.text("[Bild]", 0),
-            Tag::Table(_) => {
+            // Bilder können wir nicht zeichnen: Alt-Text bleibt stehen (wie bei
+            // GitHub, wenn das Bild fehlt) und wird als Bild-Hinweis markiert.
+            Tag::Image { .. } => self.text("🖼 ", 0),
+            Tag::Table(alignments) => {
                 self.end_line();
                 self.in_table = true;
                 self.table_rows.clear();
+                self.table_alignments = alignments;
+            }
+            Tag::MetadataBlock(_) => self.in_metadata = true,
+            Tag::FootnoteDefinition(name) => {
+                self.end_line();
+                self.block = Block::Para;
+                self.text(&format!("[{name}] "), 0);
             }
             Tag::TableHead => {
                 self.head_row = true;
@@ -357,7 +457,15 @@ impl Renderer {
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::CodeBlock => {
+            TagEnd::Heading(level) => {
+                self.end_line();
+                if matches!(level, HeadingLevel::H1 | HeadingLevel::H2) {
+                    // GitHub-CSS: border-bottom unter h1/h2.
+                    let rule = "─".repeat(self.rule_chars);
+                    self.push_line(rule, Block::HeadingRule, Vec::new(), 0, false);
+                }
+            }
+            TagEnd::Paragraph | TagEnd::Item => {
                 self.end_line();
             }
             TagEnd::BlockQuote(_) => self.quote = self.quote.saturating_sub(1),
@@ -365,6 +473,7 @@ impl Renderer {
                 self.lists.pop();
                 self.list_level = self.lists.len();
             }
+            TagEnd::MetadataBlock(_) => self.in_metadata = false,
             TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
             TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
             TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
@@ -381,6 +490,13 @@ impl Renderer {
             }
             TagEnd::TableRow => {
                 self.table_rows.push((false, std::mem::take(&mut self.row)));
+            }
+            TagEnd::CodeBlock => {
+                self.end_line();
+                if let Some(last) = self.lines.last_mut() {
+                    last.edge |= 2;
+                }
+                self.code_lines = 0;
             }
             TagEnd::Table => {
                 self.in_table = false;
@@ -413,32 +529,51 @@ impl Renderer {
     }
 }
 
-pub fn render(markdown: &str) -> Vec<Line> {
+/// `rule_chars` = Anzahl `─`, die die Satzbreite füllen (wird vom Widget gemessen).
+pub fn render_with_rule(markdown: &str, rule_chars: usize) -> Vec<Line> {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
     options.insert(Options::ENABLE_FOOTNOTES);
-    options.insert(Options::ENABLE_SMART_PUNCTUATION);
+    // GFM: Autolinks ohne spitze Klammern, weitere GitHub-Erweiterungen.
+    options.insert(Options::ENABLE_GFM);
+    // YAML-Frontmatter wird erkannt und ausgeblendet (statt als Trennlinie zu erscheinen).
+    options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    options.insert(Options::ENABLE_MATH);
+    // SMART_PUNCTUATION bewusst nicht: CommonMark und GFM ersetzen keine
+    // Anführungszeichen oder Gedankenstriche. Standardtreue vor Optik.
 
     let mut renderer = Renderer::new();
+    renderer.rule_chars = rule_chars.max(8);
     for event in Parser::new_ext(markdown, options) {
         match event {
             Event::Start(tag) => renderer.start(tag),
             Event::End(tag) => renderer.end(tag),
-            Event::Text(text) => renderer.text(&text, 0),
+            Event::InlineMath(text) => renderer.text(&text, CODE),
+            Event::DisplayMath(text) => {
+                renderer.block = Block::Code;
+                renderer.text(&text, 0);
+                renderer.end_line();
+                renderer.block = Block::Para;
+            }
+            Event::Text(text) => {
+                if !renderer.in_metadata {
+                    renderer.text(&text, 0);
+                }
+            }
             Event::Code(text) => renderer.text(&text, CODE),
             Event::SoftBreak => renderer.soft_break(),
             Event::HardBreak => renderer.end_line(),
             Event::Rule => {
                 renderer.end_line();
-                renderer.text("────────────────────────", 0);
-                renderer.block = Block::Rule;
-                renderer.end_line();
+                let rule = "─".repeat(renderer.rule_chars);
+                renderer.push_line(rule, Block::Rule, Vec::new(), 0, false);
                 renderer.block = Block::Para;
             }
             Event::TaskListMarker(done) => {
-                renderer.text(if done { "☑ " } else { "☐ " }, 0);
+                // GitHub setzt die Checkbox an die Stelle des Aufzählungszeichens.
+                renderer.marker = Some(if done { "☑  " } else { "☐  " }.to_string());
             }
             _ => {}
         }
@@ -460,9 +595,13 @@ struct Tags {
     code: gtk::TextTag,
     item: gtk::TextTag,
     rule: gtk::TextTag,
+    heading_rule: gtk::TextTag,
     table_head: gtk::TextTag,
     table_row: gtk::TextTag,
+    code_first: gtk::TextTag,
+    code_last: gtk::TextTag,
     li: [gtk::TextTag; 4],
+    li_cont: [gtk::TextTag; 4],
     quote_level: [gtk::TextTag; 3],
     bold: gtk::TextTag,
     italic: gtk::TextTag,
@@ -475,7 +614,7 @@ impl Tags {
     fn new(buffer: &gtk::TextBuffer, view: &gtk::TextView) -> Self {
         let fg = theme::foreground(view);
         let dim = theme::hex(&fg, Some(0x99));
-        let faint = theme::hex(&fg, Some(0x40));
+        let faint = theme::hex(&fg, Some(0x55));
         let code_bg = theme::hex(&fg, Some(0x14));
         let link = if theme::dark_for(view) {
             "#78aeed"
@@ -488,8 +627,8 @@ impl Tags {
             para: mk(buffer, "para", |tag| {
                 tag.pixels_below_lines(10).pixels_inside_wrap(7)
             }),
-            h1: heading(buffer, "h1", 2.00, 26, 12),
-            h2: heading(buffer, "h2", 1.50, 22, 10),
+            h1: heading(buffer, "h1", 2.00, 18, 4),
+            h2: heading(buffer, "h2", 1.50, 16, 4),
             h3: heading(buffer, "h3", 1.25, 18, 8),
             h4: heading(buffer, "h4", 1.10, 16, 6),
             h5: heading(buffer, "h5", 1.00, 14, 6),
@@ -510,15 +649,22 @@ impl Tags {
                     .scale(0.85)
                     .left_margin(16)
                     .right_margin(16)
-                    .pixels_above_lines(8)
-                    .pixels_below_lines(8)
-                    .pixels_inside_wrap(4)
+                    .pixels_below_lines(5)
             }),
+            code_first: mk(buffer, "code-first", |tag| tag.pixels_above_lines(12)),
+            code_last: mk(buffer, "code-last", |tag| tag.pixels_below_lines(12)),
             item: mk(buffer, "item", |tag| tag.pixels_below_lines(4)),
             rule: mk(buffer, "rule", |tag| {
                 tag.foreground(faint.as_str())
                     .pixels_above_lines(16)
                     .pixels_below_lines(16)
+            }),
+            heading_rule: mk(buffer, "heading-rule", |tag| {
+                // Kein scale(): die Anzahl der ─ wird bei 100 % gemessen und muss
+                // die Satzbreite exakt füllen.
+                tag.foreground(faint.as_str())
+                    .pixels_above_lines(4)
+                    .pixels_below_lines(12)
             }),
             table_head: mk(buffer, "table-head", |tag| {
                 tag.family("monospace")
@@ -527,15 +673,19 @@ impl Tags {
                     .pixels_below_lines(2)
             }),
             table_row: mk(buffer, "table-row", |tag| {
-                tag.family("monospace")
-                    .scale(0.85)
-                    .pixels_below_lines(2)
+                tag.family("monospace").scale(0.85).pixels_below_lines(2)
             }),
             li: [
                 mk(buffer, "li-1", |tag| tag.left_margin(28).indent(-16)),
                 mk(buffer, "li-2", |tag| tag.left_margin(56).indent(-16)),
                 mk(buffer, "li-3", |tag| tag.left_margin(84).indent(-16)),
                 mk(buffer, "li-4", |tag| tag.left_margin(112).indent(-16)),
+            ],
+            li_cont: [
+                mk(buffer, "li-cont-1", |tag| tag.left_margin(44)),
+                mk(buffer, "li-cont-2", |tag| tag.left_margin(72)),
+                mk(buffer, "li-cont-3", |tag| tag.left_margin(100)),
+                mk(buffer, "li-cont-4", |tag| tag.left_margin(128)),
             ],
             quote_level: [
                 mk(buffer, "quote-1", |tag| tag.left_margin(20)),
@@ -565,18 +715,27 @@ impl Tags {
             &self.h4,
             &self.h5,
             &self.h6,
-            &self.item,
             &self.rule,
+            &self.heading_rule,
             &self.table_head,
             &self.table_row,
         ] {
             tag.set_left_margin(base);
             tag.set_right_margin(base);
         }
+        // `item` bekommt bewusst keinen Rand: der Einzug kommt aus den li-Tags,
+        // sonst überschreibt eine der beiden Tag-Prioritäten den anderen Wert.
         self.code.set_left_margin(base + 16);
         self.code.set_right_margin(base + 16);
+        self.code_first.set_left_margin(base + 16);
+        self.code_first.set_right_margin(base + 16);
+        self.code_last.set_left_margin(base + 16);
+        self.code_last.set_right_margin(base + 16);
         for (index, tag) in self.li.iter().enumerate() {
             tag.set_left_margin(base + 28 * (index as i32 + 1));
+        }
+        for (index, tag) in self.li_cont.iter().enumerate() {
+            tag.set_left_margin(base + 28 * (index as i32 + 1) + 16);
         }
         for (index, tag) in self.quote_level.iter().enumerate() {
             tag.set_left_margin(base + 20 * (index as i32 + 1));
@@ -596,6 +755,7 @@ impl Tags {
             Block::Code => &self.code,
             Block::Item => &self.item,
             Block::Rule => &self.rule,
+            Block::HeadingRule => &self.heading_rule,
             Block::TableHead => &self.table_head,
             Block::TableRow => &self.table_row,
         }
@@ -635,7 +795,18 @@ fn apply_tags(buffer: &gtk::TextBuffer, tags: &Tags, lines: &[Line]) {
             let start = buffer.iter_at_offset(line_start);
             let end = buffer.iter_at_offset(line_start + line_len);
             buffer.apply_tag(tags.block(line.block), &start, &end);
+            if line.block == Block::Code {
+                if line.edge & 1 != 0 {
+                    buffer.apply_tag(&tags.code_first, &start, &end);
+                }
+                if line.edge & 2 != 0 {
+                    buffer.apply_tag(&tags.code_last, &start, &end);
+                }
+            }
             let level = match line.block {
+                Block::Item if line.continuation => {
+                    Some(&tags.li_cont[(line.level as usize).min(3)])
+                }
                 Block::Item => Some(&tags.li[(line.level as usize).min(3)]),
                 Block::Quote => Some(&tags.quote_level[(line.level as usize).min(2)]),
                 _ => None,
@@ -737,8 +908,16 @@ impl Preview {
         }
     }
 
-    pub fn set_markdown(&self, markdown: &str) {
-        self.patch(render(markdown));
+    /// Rendert mit einer Trennlinienbreite, die zur tatsächlichen Schrift passt.
+    pub fn render_text(&self, markdown: &str) {
+        let layout = self.view.create_pango_layout(Some("─"));
+        let (char_width, _) = layout.pixel_size();
+        let chars = if char_width > 0 {
+            (CONTENT_WIDTH / char_width).max(10) as usize
+        } else {
+            76
+        };
+        self.patch(render_with_rule(markdown, chars));
     }
 
     /// Palette der Vorschau an das Syntax-Schema des Editors angleichen
@@ -768,6 +947,7 @@ impl Preview {
 
         self.tags.quote.set_foreground(Some(dim.as_str()));
         self.tags.rule.set_foreground(Some(faint.as_str()));
+        self.tags.heading_rule.set_foreground(Some(faint.as_str()));
         self.tags
             .code
             .set_paragraph_background(Some(code_background.as_str()));
@@ -785,6 +965,8 @@ impl Preview {
             block: Block::Quote,
             runs: Vec::new(),
             level: 0,
+            edge: 0,
+            continuation: false,
         }]);
     }
 
@@ -856,17 +1038,19 @@ mod tests {
 
     #[test]
     fn headings_and_paragraphs() {
-        let lines = render("# Titel\n\nEin **fetter** Text.");
+        let lines = render_with_rule("# Titel\n\nEin **fetter** Text.", 76);
         assert_eq!(lines[0].block, Block::H1);
         assert_eq!(lines[0].text, "Titel");
-        assert_eq!(lines[1].block, Block::Para);
-        assert_eq!(lines[1].text, "Ein fetter Text.");
-        assert!(lines[1].runs.iter().any(|run| run.flags & BOLD != 0));
+        // GitHub-CSS: unter h1 folgt eine Trennlinie
+        assert_eq!(lines[1].block, Block::HeadingRule);
+        assert_eq!(lines[2].block, Block::Para);
+        assert_eq!(lines[2].text, "Ein fetter Text.");
+        assert!(lines[2].runs.iter().any(|run| run.flags & BOLD != 0));
     }
 
     #[test]
     fn code_block_keeps_offsets() {
-        let lines = render("```\na\nb\n```\n");
+        let lines = render_with_rule("```\na\nb\n```\n", 76);
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].start, 0);
         assert_eq!(lines[1].start, 2);
@@ -875,7 +1059,7 @@ mod tests {
 
     #[test]
     fn lists_get_markers() {
-        let lines = render("- eins\n- zwei\n");
+        let lines = render_with_rule("- eins\n- zwei\n", 76);
         assert_eq!(lines[0].text, "•  eins");
         assert_eq!(lines[1].text, "•  zwei");
     }
@@ -893,10 +1077,10 @@ mod tests {
                 continue;
             };
             // Aufwärmen
-            std::hint::black_box(render(&text).len());
+            std::hint::black_box(render_with_rule(&text, 76).len());
             let start = std::time::Instant::now();
             for _ in 0..runs {
-                std::hint::black_box(render(&text));
+                std::hint::black_box(render_with_rule(&text, 76));
             }
             let per_run = start.elapsed() / runs;
             println!(
@@ -911,7 +1095,7 @@ mod tests {
 
     #[test]
     fn soft_break_joins_with_space() {
-        let lines = render("ein\nzwei\n");
+        let lines = render_with_rule("ein\nzwei\n", 76);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].text, "ein zwei");
     }

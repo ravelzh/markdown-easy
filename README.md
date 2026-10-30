@@ -73,6 +73,32 @@ eigenen Themes passen Theme-Name und Portal-Einstellung (`prefer-light`) oft nic
 zusammen. Wechselt das Theme oder `color-scheme`, werden Syntax-Schema und
 Vorschaufarben sofort nachgezogen, ohne Neustart.
 
+## Markdown-Standard: was unterstützt wird
+
+Parser: `pulldown-cmark` 0.13 (CommonMark 0.31.2). Aktivierte Erweiterungen und
+ihr Stand in der Darstellung:
+
+| Feature | Stand |
+|---|---|
+| CommonMark-Grundelemente | ✓ vollständig (Überschriften ATX/Setext, Listen, Zitate, Code, Betonung, Links) |
+| Tabellen (GFM) | ✓ inkl. Spaltenausrichtung `:--` / `:-:` / `--:` |
+| Durchstreichen | ✓ |
+| Aufgabenlisten | ✓ Checkbox ersetzt das Aufzählungszeichen |
+| Fußnoten | ✓ Referenz + Definition an der Stelle der Quelle |
+| GFM-Alerts (`[!NOTE]`, `[!WARNING]` …) | ✓ mit Beschriftung |
+| Mathe `$…$`, `$$…$$` | ✓ als Monospace (kein TeX-Rendering) |
+| YAML-Frontmatter | ✓ erkannt und ausgeblendet |
+| Autolinks `<https://…>` | ✓ |
+| nackte URLs (GFM-Autolink) | ✗ kann `pulldown-cmark` 0.13 nicht (`ENABLE_GFM` = Alerts) |
+| rohes HTML | ✗ wird verworfen |
+| Bilder | ~ Alt-Text mit 🖼-Marker, keine Bildanzeige |
+| Smart Punctuation | ✗ bewusst aus — CommonMark/GFM ersetzen keine Anführungszeichen |
+
+Darstellung (an GitHubs Markdown-CSS ausgerichtet): h1/h2 mit Trennlinie,
+h1 2em … h6 .85em, Tabellen als Rahmen mit ausgerichteten Spalten, Codeblöcke
+mit Hintergrund und engem Zeilenabstand, Zitate mit Balken und Einzug,
+Listen mit hängendem Einzug (• ◦ ▪) und Folgesätzen auf Textebene.
+
 ## Typografie der Vorschau (an Apostrophe angelehnt)
 
 Apostrophe rendert HTML mit GitHubs Markdown-CSS (`media/css/web/base.css`).
@@ -84,11 +110,12 @@ Diese Werte sind übernommen:
 | Zeilenhöhe | `line-height: 1.5` | `pixels_inside_wrap` 7 px |
 | Satzbreite | `max-width: 980px; margin: auto` | 760 px Textspalte, zentriert |
 | h1 … h6 | 2 / 1.5 / 1.25 / 1 / .875 / .85 em | identisch |
+| Trennlinie unter h1/h2 | `border-bottom` | Linie aus `─`, Breite per Pango gemessen |
 | Absatzabstand | `margin-bottom: .625em` | 10 px |
 | Listen | Einzug 2em, hängend | 28 px pro Ebene, `indent -16`, Zeichen • ◦ ▪ |
 | Zitat | 1em Rand + Balken | 20 px pro Ebene + `│`-Balken |
 | Codeblock | `.85em`, `pre` mit 1em Innenabstand | `.85em`, 16 px Einzug, Hintergrund |
-| Tabelle | echte Tabelle mit Zellrahmen | Monospace, Spaltenbreiten ausgerichtet |
+| Tabelle | echte Tabelle mit Zellrahmen | Rahmen aus Boxzeichen, Spalten ausgerichtet |
 
 Kosten: der Renderer rechnet Listenebenen und Tabellenspalten mit — 4,9 ms statt
 4,5 ms bei 684 KB (Benchmark: `bench_render`).
@@ -136,8 +163,8 @@ Start automatisch auf `view=editor` bzw. `view=split` migriert.
 | Kennzahl | Wert |
 |---|---|
 | Vorschau-Render, 0,4 KB | 0,008 ms |
-| Vorschau-Render, 684 KB | 4,5 ms (156 MB/s) |
-| Vorschau-Render, 1,8 MB | 9,5 ms (194 MB/s) |
+| Vorschau-Render, 684 KB | 4,5 ms (154 MB/s) |
+| Vorschau-Render, 1,8 MB | 10,7 ms (172 MB/s) |
 | Start bis Fenster sichtbar | 385 ms (3 Läufe: 374–398 ms) |
 | RSS leeres Dokument | 155 MB |
 | RSS 1,8-MB-Dokument | 167 MB |
@@ -201,9 +228,10 @@ Schema-Erkennung nach stderr.
 
 ## Bewusste Grenzen (v0.1)
 
-- Tabellen: Monospace mit ausgerichteten Spalten, aber ohne Zellrahmen.
-- Bilder werden als `[Bild]` markiert, nicht angezeigt.
-- Keine Trennlinie unter h1/h2 (Text-Tags kennen keine Rahmen).
+- Bilder: nur Alt-Text mit 🖼-Marker, keine Bildanzeige.
+- Nackte URLs werden nicht automatisch verlinkt (Parser-Limit).
+- Rohes HTML wird verworfen statt gerendert.
+- Fußnoten stehen an der Stelle der Quelle, nicht gesammelt am Dokumentende.
 - Kein Regex, keine Groß-/Kleinschreibung-Umschaltung, kein „Alle ersetzen".
 - Scroll-Gleichlauf ist anteilig (Faktor), nicht zeilengenau.
 - Änderungen durch fremde Programme werden nicht erkannt.

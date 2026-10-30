@@ -1277,7 +1277,7 @@ impl Editor {
             return;
         }
         self.preview.fit_width();
-        self.preview.set_markdown(&self.current_text());
+        self.preview.render_text(&self.current_text());
     }
 
     // ---------------------------------------------------------------- Status
