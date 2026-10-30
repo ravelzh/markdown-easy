@@ -46,20 +46,24 @@ Zwei bewusste Entscheidungen:
 ### Ansicht und Design
 
 Beim Öffnen einer Datei startet Markdown Easy in der **Ansicht** (nur Vorschau).
-In der Kopfleiste schaltet ein Dreifach-Umschalter zwischen **Editor**, **Beide**
-und **Ansicht**; `F9` schaltet durch, `Ctrl+1` / `Ctrl+2` / `Ctrl+3` wählen direkt.
-Die Wahl wird gespeichert. Ein leeres Dokument (Start ohne Datei, `Ctrl+N`)
-beginnt immer im Editor — in der Vorschau gäbe es nichts zu tippen.
+In der Kopfleiste sitzt ein Dreifach-Umschalter als **Icon-Schieberegler**
+(Stift = Editor, zwei Flächen = Beide, Auge = Ansicht) mit Tooltips:
+`F9` schaltet durch, `Ctrl+1` / `Ctrl+2` / `Ctrl+3` wählen direkt. Die Wahl wird
+gespeichert. Ein leeres Dokument (Start ohne Datei, `Ctrl+N`) beginnt immer im
+Editor — in der Vorschau gäbe es nichts zu tippen.
 
 Die Kopfleiste ist flach gehalten und folgt dem Aufbau von Apostrophe:
-links Neu, Öffnen (mit Zuletzt-Liste aus dem systemweiten Recent-Manager)
-und Speichern, rechts Ansicht, Suche, Design und Menü.
+links Neu, Öffnen (mit Zuletzt-Liste aus dem systemweiten Recent-Manager) und
+Speichern, rechts Ansicht, Suche und Menü (`F10`).
 
-Rechts daneben steht der Design-Knopf: **System**, **Hell** oder **Dunkel**.„System" folgt dem Theme, „Hell"/„Dunkel" erzwingen die Variante (über
-`gtk-application-prefer-dark-theme`). Bringt das System-Theme die gewünschte
-Variante nicht mit (RavelOS-HUD-Phosphor existiert nur dunkel), wird im Idle
-geprüft und auf `Mint-Y` / `Mint-Y-Dark` (bzw. `Adwaita` / `Adwaita-dark`)
-ausgewichen. Beides steht auch im Menü unter **Ansicht**.
+Das **Drei-Punkte-Menü** ist ein echtes Widget-Popover wie bei Apostrophe, kein
+Menümodell — nur so lassen sich Icons darstellen. Oben steht der Design-Umschalter
+als Icon-Reihe (Zahnrad = System, Mond = Dunkel, Sonne = Hell), darunter die
+Aktionen mit ihren Kürzeln. „System" folgt dem Theme, „Hell"/„Dunkel" erzwingen
+die Variante über `gtk-application-prefer-dark-theme`. Bringt das System-Theme
+die gewünschte Variante nicht mit (RavelOS-HUD-Phosphor existiert nur dunkel),
+wird im Idle geprüft und auf `Mint-Y` / `Mint-Y-Dark` (bzw. `Adwaita` /
+`Adwaita-dark`) ausgewichen.
 
 ### Theme folgt dem System — auch zur Laufzeit
 
@@ -134,6 +138,7 @@ docker run --rm -v "$PWD":/src:ro -w /work markdown-dev bash -c 'cp -r /src/. /w
 | `Ctrl+F` / `Ctrl+H` | Suchen / Ersetzen (Trefferzahl, vor/zurück) |
 | `Ctrl+G` / `Ctrl+Shift+G` | Nächster / vorheriger Treffer |
 | `Esc` | Suche schließen |
+| `F10` | Drei-Punkte-Menü öffnen |
 | `F11` | Vollbild |
 | `Ctrl+Q` | Beenden (mit Rückfrage bei Änderungen) |
 

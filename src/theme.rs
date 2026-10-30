@@ -31,6 +31,21 @@ pub const APP_CSS: &str = r#"
   opacity: 0.6;
   padding: 4px 8px 2px 8px;
 }
+.menu-row {
+  padding: 4px 6px;
+}
+.theme-switcher {
+  margin-bottom: 6px;
+}
+.menu-accel {
+  margin-left: 24px;
+  opacity: 0.65;
+}
+.menu-sep {
+  background-color: alpha(currentColor, 0.18);
+  min-height: 1px;
+  margin: 4px 2px;
+}
 .preview-pane text {
   background-color: alpha(currentColor, 0.0);
 }

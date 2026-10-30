@@ -57,6 +57,7 @@ fn register_accels(app: &gtk::Application) {
         ),
         ("win.zoom-out", &["<Ctrl>minus", "<Ctrl>KP_Subtract"]),
         ("win.zoom-reset", &["<Ctrl>0", "<Ctrl>KP_0"]),
+        ("win.menu", &["F10"]),
         ("win.find", &["<Ctrl>F"]),
         ("win.find-replace", &["<Ctrl>H"]),
         ("win.search-next", &["<Ctrl>G"]),

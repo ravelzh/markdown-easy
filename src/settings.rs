@@ -30,19 +30,19 @@ impl ViewMode {
         Self::ALL.into_iter().find(|mode| mode.as_str() == value)
     }
 
-    pub fn label(self) -> &'static str {
-        match self {
-            ViewMode::Editor => "Editor",
-            ViewMode::Split => "Beide",
-            ViewMode::Viewer => "Ansicht",
-        }
-    }
-
     pub fn tooltip(self) -> &'static str {
         match self {
             ViewMode::Editor => "Nur Quelltext",
             ViewMode::Split => "Quelltext und Vorschau",
             ViewMode::Viewer => "Nur Vorschau",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            ViewMode::Editor => "text-editor-symbolic",
+            ViewMode::Split => "view-dual-symbolic",
+            ViewMode::Viewer => "view-reveal-symbolic",
         }
     }
 
@@ -99,6 +99,13 @@ impl ThemeMode {
             ThemeMode::System => "System",
             ThemeMode::Dark => "Dunkel",
             ThemeMode::Light => "Hell",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            ThemeMode::System => "preferences-system-symbolic",
+            ThemeMode::Dark => "weather-clear-night-symbolic",
+            ThemeMode::Light => "weather-clear-symbolic",
         }
     }
 }

@@ -31,7 +31,10 @@ pub struct Editor {
     preview_scroller: gtk::ScrolledWindow,
     preview: Preview,
     mode_buttons: Vec<gtk::ToggleButton>,
-    theme_button: gtk::MenuButton,
+    menu_button: gtk::MenuButton,
+    menu_popover: gtk::Popover,
+    menu_list: gtk::Box,
+    theme_buttons: RefCell<Vec<gtk::ToggleButton>>,
     search_bar: gtk::Box,
     replace_row: gtk::Box,
     search_entry: gtk::SearchEntry,
@@ -238,7 +241,7 @@ impl Editor {
         let mut mode_buttons: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
         for mode in ViewMode::ALL {
             let button = gtk::ToggleButton::builder()
-                .label(mode.label())
+                .icon_name(mode.icon())
                 .tooltip_text(mode.tooltip())
                 .build();
             if let Some(first) = mode_buttons.first() {
@@ -248,50 +251,21 @@ impl Editor {
             mode_buttons.push(button);
         }
 
-        // Design: System / Hell / Dunkel
-        let theme_menu = gio::Menu::new();
-        for mode in ThemeMode::ALL {
-            theme_menu.append_item(&menu_item(mode.label(), "win.theme-mode", mode.as_str()));
-        }
-        let theme_button = gtk::MenuButton::builder()
-            .label(settings.theme.label())
-            .tooltip_text("Design")
-            .menu_model(&theme_menu)
-            .build();
-
-        // Menü mit Ansicht- und Design-Einträgen
-        let view_section = gio::Menu::new();
-        for mode in ViewMode::ALL {
-            view_section.append_item(&menu_item(mode.label(), "win.view-mode", mode.as_str()));
-        }
-        let theme_section = gio::Menu::new();
-        for mode in ThemeMode::ALL {
-            theme_section.append_item(&menu_item(
-                &format!("Design: {}", mode.label()),
-                "win.theme-mode",
-                mode.as_str(),
-            ));
-        }
-        let view_menu = gio::Menu::new();
-        view_menu.append_section(None, &view_section);
-        view_menu.append_section(None, &theme_section);
-
-        let menu = gio::Menu::new();
-        menu.append(Some("Neu"), Some("win.new"));
-        menu.append(Some("Öffnen…"), Some("win.open"));
-        menu.append(Some("Speichern"), Some("win.save"));
-        menu.append(Some("Speichern unter…"), Some("win.save-as"));
-        menu.append_submenu(Some("Ansicht"), &view_menu);
-        menu.append(Some("Suchen…"), Some("win.find"));
-        menu.append(Some("Ersetzen…"), Some("win.find-replace"));
-        menu.append(Some("Zoom zurücksetzen"), Some("win.zoom-reset"));
-        menu.append(Some("Vollbild"), Some("win.toggle-focus"));
-        menu.append(Some("Beenden"), Some("win.quit"));
+        // Menü: eigenes Popover mit Widgets (wie Apostrophe) – nur so lassen sich
+        // Icons und ein Design-Umschalter sauber darstellen.
+        let menu_list = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        menu_list.set_width_request(260);
+        menu_list.set_margin_top(10);
+        menu_list.set_margin_bottom(10);
+        menu_list.set_margin_start(10);
+        menu_list.set_margin_end(10);
+        let menu_popover = gtk::Popover::new();
+        menu_popover.set_child(Some(&menu_list));
 
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
-            .tooltip_text("Menü")
-            .menu_model(&menu)
+            .tooltip_text("Menü (F10)")
+            .popover(&menu_popover)
             .build();
 
         let search_toggle = gtk::ToggleButton::builder()
@@ -300,7 +274,6 @@ impl Editor {
             .build();
 
         header.pack_end(&menu_button);
-        header.pack_end(&theme_button);
         header.pack_end(&search_toggle);
         header.pack_end(&mode_box);
         // --- Statusleiste ----------------------------------------------------
@@ -358,7 +331,10 @@ impl Editor {
             preview_scroller,
             preview,
             mode_buttons,
-            theme_button,
+            menu_button,
+            menu_popover,
+            menu_list,
+            theme_buttons: RefCell::new(Vec::new()),
             search_bar,
             replace_row,
             search_entry,
@@ -384,6 +360,7 @@ impl Editor {
 
         editor.wire_actions();
         editor.wire_events();
+        editor.build_menu();
         editor.apply_gtk_theme(initial_theme);
         editor.refresh_scheme();
         editor.set_view_mode(initial_view, false);
@@ -567,6 +544,23 @@ impl Editor {
         }
         self.window.add_action(&action);
 
+        let action = gio::SimpleAction::new("menu", None);
+        {
+            let s = self.clone();
+            action.connect_activate(move |_, _| {
+                s.menu_button.popup();
+                if std::env::var_os("MARKDOWN_EASY_DEBUG").is_some() {
+                    eprintln!(
+                        "[menu] popup: sichtbar={} parent={} kinder={}",
+                        s.menu_popover.is_visible(),
+                        s.menu_popover.parent().is_some(),
+                        s.menu_popover.child().is_some()
+                    );
+                }
+            });
+        }
+        self.window.add_action(&action);
+
         let action = gio::SimpleAction::new("quit", None);
         {
             let s = self.clone();
@@ -695,7 +689,16 @@ impl Editor {
 
     fn set_theme_mode(self: &Rc<Self>, mode: ThemeMode) {
         self.theme_mode.set(mode);
-        self.theme_button.set_label(mode.label());
+        for (index, button) in self.theme_buttons.borrow().iter().enumerate() {
+            button.set_active(ThemeMode::ALL[index] == mode);
+        }
+        if let Some(action) = self
+            .window
+            .lookup_action("theme-mode")
+            .and_then(|action| action.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_state(&mode.as_str().to_variant());
+        }
         {
             let mut settings = self.settings.borrow_mut();
             settings.theme = mode;
@@ -1169,6 +1172,98 @@ impl Editor {
         }
     }
 
+    /// Baut das Drei-Punkte-Menü: Design-Reihe mit Icons, darunter die Aktionen
+    /// (Aufbau wie Apostrophes Popover: Widgets statt Menümodell).
+    fn build_menu(self: &Rc<Self>) {
+        let list = &self.menu_list;
+        while let Some(child) = list.first_child() {
+            list.remove(&child);
+        }
+
+        let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        theme_row.add_css_class("linked");
+        theme_row.add_css_class("theme-switcher");
+        theme_row.set_halign(gtk::Align::Center);
+        let mut theme_buttons: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
+        for mode in ThemeMode::ALL {
+            let button = gtk::ToggleButton::builder()
+                .icon_name(mode.icon())
+                .tooltip_text(mode.label())
+                .active(mode == self.theme_mode.get())
+                .width_request(48)
+                .build();
+            if let Some(first) = theme_buttons.first() {
+                button.set_group(Some(first));
+            }
+            let s = self.clone();
+            button.connect_toggled(move |button| {
+                if button.is_active() && s.theme_mode.get() != mode {
+                    s.set_theme_mode(mode);
+                }
+            });
+            theme_row.append(&button);
+            theme_buttons.push(button);
+        }
+        list.append(&theme_row);
+        *self.theme_buttons.borrow_mut() = theme_buttons;
+
+        let groups: [&[(&str, &str, &str)]; 3] = [
+            &[
+                ("Neu", "Ctrl+N", "new"),
+                ("Öffnen…", "Ctrl+O", "open"),
+                ("Speichern", "Ctrl+S", "save"),
+                ("Speichern unter…", "Ctrl+Shift+S", "save-as"),
+            ],
+            &[
+                ("Suchen…", "Ctrl+F", "find"),
+                ("Ersetzen…", "Ctrl+H", "find-replace"),
+            ],
+            &[
+                ("Zoom zurücksetzen", "Ctrl+0", "zoom-reset"),
+                ("Vollbild", "F11", "toggle-focus"),
+                ("Beenden", "Ctrl+Q", "quit"),
+            ],
+        ];
+
+        for group in groups {
+            list.append(&menu_separator());
+            for (label, accel, action) in group {
+                list.append(&self.menu_entry(label, Some(accel), action));
+            }
+        }
+    }
+
+    fn menu_entry(self: &Rc<Self>, label: &str, accel: Option<&str>, action: &str) -> gtk::Button {
+        let row = gtk::Box::new(gtk::Orientation::Horizontal, 24);
+        let text = gtk::Label::new(Some(label));
+        text.set_xalign(0.0);
+        text.set_hexpand(true);
+        row.append(&text);
+        if let Some(accel) = accel {
+            let hint = gtk::Label::new(Some(accel));
+            hint.add_css_class("menu-accel");
+            row.append(&hint);
+        }
+
+        let button = gtk::Button::builder().child(&row).has_frame(false).build();
+        button.add_css_class("menu-row");
+
+        let s = self.clone();
+        let popover = self.menu_popover.clone();
+        let action = action.to_string();
+        button.connect_clicked(move |_| {
+            popover.popdown();
+            s.activate_action(&action);
+        });
+        button
+    }
+
+    fn activate_action(&self, name: &str) {
+        if let Some(action) = self.window.lookup_action(name) {
+            action.activate(None);
+        }
+    }
+
     fn refresh_preview(&self) {
         if !self.preview_scroller.is_visible() {
             return;
@@ -1270,13 +1365,10 @@ fn mark_recent(path: &Path) {
     gtk::RecentManager::default().add_item(uri.as_str());
 }
 
-/// Menüeintrag mit Aktion und Zielwert als Attribute – nicht über die
-/// `action::ziel`-Kurzschreibweise, damit kein GVariant-Text geparst wird.
-fn menu_item(label: &str, action: &str, target: &str) -> gio::MenuItem {
-    let item = gio::MenuItem::new(Some(label), None);
-    item.set_attribute_value("action", Some(&action.to_variant()));
-    item.set_attribute_value("target", Some(&target.to_variant()));
-    item
+fn menu_separator() -> gtk::Separator {
+    let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
+    separator.add_css_class("menu-sep");
+    separator
 }
 
 fn set_prefer_dark(settings: &gtk::Settings, dark: bool) {
@@ -1397,22 +1489,4 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = handle.sync_all();
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn menu_item_carries_action_and_string_target() {
-        let item = menu_item("Ansicht", "win.view-mode", "viewer");
-        let action = item
-            .attribute_value("action", None)
-            .and_then(|value| value.get::<String>());
-        let target = item
-            .attribute_value("target", None)
-            .and_then(|value| value.get::<String>());
-        assert_eq!(action.as_deref(), Some("win.view-mode"));
-        assert_eq!(target.as_deref(), Some("viewer"));
-    }
 }
