@@ -13,8 +13,8 @@ use sourceview5::prelude::*;
 
 use crate::preview::PREVIEW_LIMIT_CHARS;
 use crate::settings::{Settings, ThemeMode, ViewMode};
-use crate::viewer::Viewer;
 use crate::theme;
+use crate::viewer::Viewer;
 use crate::zoom::Zoom;
 
 struct Doc {
@@ -42,6 +42,7 @@ pub struct Editor {
     replace_entry: gtk::Entry,
     search_toggle: gtk::ToggleButton,
     match_label: gtk::Label,
+    zoom_button: RefCell<gtk::Button>,
     open_popover: gtk::Popover,
     open_list: gtk::Box,
     search_settings: sourceview5::SearchSettings,
@@ -345,6 +346,7 @@ impl Editor {
             replace_entry,
             search_toggle,
             match_label,
+            zoom_button: RefCell::new(gtk::Button::new()),
             open_popover,
             open_list,
             search_settings,
@@ -650,6 +652,7 @@ impl Editor {
         // Nach dem ersten Map ist der Style aufgelöst: Farben nachziehen.
         let s = self.clone();
         self.window.connect_map(move |_| {
+            s.log_backends();
             if s.theme_mode.get() == ThemeMode::System {
                 s.refresh_scheme();
             } else {
@@ -779,6 +782,32 @@ impl Editor {
                 self.theme_mode.get()
             );
         }
+    }
+
+    /// Welche Backends laufen? Nur mit MARKDOWN_EASY_DEBUG=1.
+    fn log_backends(&self) {
+        if std::env::var_os("MARKDOWN_EASY_DEBUG").is_none() {
+            return;
+        }
+        let display = gtk::gdk::Display::default();
+        let backend = display
+            .as_ref()
+            .map(|display| display.name().to_string())
+            .unwrap_or_default();
+        let renderer = self
+            .window
+            .native()
+            .and_then(|native| native.renderer())
+            .map(|renderer| renderer.type_().name().to_string())
+            .unwrap_or_else(|| "unbekannt".to_string());
+        eprintln!(
+            "[gpu] Display={backend} GSK-Renderer={renderer} Vorschau={}",
+            if self.viewer.is_web() {
+                "WebKit"
+            } else {
+                "nativ"
+            }
+        );
     }
 
     /// Grober, aber billiger Scroll-Gleichlauf: Anteil statt Zeilennummer.
@@ -1193,6 +1222,36 @@ impl Editor {
             list.remove(&child);
         }
 
+        // Zoom: −  100 %  +  (bleibt im Menü offen, damit man mehrfach klicken kann)
+        let zoom_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        zoom_row.add_css_class("linked");
+        zoom_row.set_halign(gtk::Align::Center);
+        zoom_row.set_margin_bottom(8);
+
+        let zoom_out = gtk::Button::builder()
+            .icon_name("zoom-out-symbolic")
+            .tooltip_text("Kleiner (Ctrl+-)")
+            .build();
+        zoom_out.set_action_name(Some("win.zoom-out"));
+
+        let zoom_button = gtk::Button::builder()
+            .label(format!("{} %", self.zoom.percent()))
+            .tooltip_text("Zoom zurücksetzen (Ctrl+0)")
+            .build();
+        zoom_button.set_action_name(Some("win.zoom-reset"));
+
+        let zoom_in = gtk::Button::builder()
+            .icon_name("zoom-in-symbolic")
+            .tooltip_text("Größer (Ctrl++)")
+            .build();
+        zoom_in.set_action_name(Some("win.zoom-in"));
+
+        zoom_row.append(&zoom_out);
+        zoom_row.append(&zoom_button);
+        zoom_row.append(&zoom_in);
+        list.append(&zoom_row);
+        *self.zoom_button.borrow_mut() = zoom_button;
+
         let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         theme_row.add_css_class("linked");
         theme_row.add_css_class("theme-switcher");
@@ -1321,6 +1380,7 @@ impl Editor {
         let zoom = self.zoom.percent();
         self.status_stats
             .set_text(&format!("{lines} Zeilen · {chars} Zeichen · {zoom} %"));
+        self.zoom_button.borrow().set_label(&format!("{zoom} %"));
     }
 
     fn show_error(&self, message: &str, detail: &str) {
@@ -1378,7 +1438,11 @@ fn recent_files(limit: usize) -> Vec<(String, PathBuf)> {
 fn base_uri(path: &Path) -> Option<String> {
     let directory = path.parent()?;
     let uri = gio::File::for_path(directory).uri().to_string();
-    Some(if uri.ends_with('/') { uri } else { format!("{uri}/") })
+    Some(if uri.ends_with('/') {
+        uri
+    } else {
+        format!("{uri}/")
+    })
 }
 
 fn mark_recent(path: &Path) {

@@ -57,9 +57,10 @@ links Neu, Öffnen (mit Zuletzt-Liste aus dem systemweiten Recent-Manager) und
 Speichern, rechts Ansicht, Suche und Menü (`F10`).
 
 Das **Drei-Punkte-Menü** ist ein echtes Widget-Popover wie bei Apostrophe, kein
-Menümodell — nur so lassen sich Icons darstellen. Oben steht der Design-Umschalter
-als Icon-Reihe (Zahnrad = System, Mond = Dunkel, Sonne = Hell), darunter die
-Aktionen mit ihren Kürzeln. „System" folgt dem Theme, „Hell"/„Dunkel" erzwingen
+Menümodell — nur so lassen sich Icons darstellen. Oben steht ein Zoom-Regler
+(−  100 %  +, Klick auf die Prozentzahl setzt zurück), darunter der
+Design-Umschalter als Icon-Reihe (Zahnrad = System, Mond = Dunkel, Sonne = Hell)
+und die Aktionen mit ihren Kürzeln. „System" folgt dem Theme, „Hell"/„Dunkel" erzwingen
 die Variante über `gtk-application-prefer-dark-theme`. Bringt das System-Theme
 die gewünschte Variante nicht mit (RavelOS-HUD-Phosphor existiert nur dunkel),
 wird im Idle geprüft und auf `Mint-Y` / `Mint-Y-Dark` (bzw. `Adwaita` /
@@ -124,6 +125,10 @@ ihr Stand in der Darstellung:
 | nackte URLs (GFM-Autolink) | ✗ kann `pulldown-cmark` 0.13 nicht (`ENABLE_GFM` = Alerts) |
 | rohes HTML | ✗ wird verworfen |
 | Bilder | ~ Alt-Text mit 🖼-Marker, keine Bildanzeige |
+| Syntax-Highlighting der Codeblöcke | ✓ `syntect` (reines Rust, ~200 Sprachen) |
+| Fußnoten am Dokumentende | ✓ GitHub/pandoc-Anordnung (Definitionen werden gesammelt) |
+| Hoch-/Tiefstellung `^x^`, `~x~` | ✓ (pandoc-kompatibel, wie Apostrophe) |
+| Mathe-Darstellung | ✗ nur als Text — kein MathJax/KaTeX |
 | Smart Punctuation | ✗ bewusst aus — CommonMark/GFM ersetzen keine Anführungszeichen |
 
 Darstellung (an GitHubs Markdown-CSS ausgerichtet): h1/h2 mit Trennlinie,
@@ -219,6 +224,25 @@ Speicher; das Dokument kostet ~2–3× seiner Dateigröße.
 Wer RAM spart: `GSK_RENDERER=cairo markdown-easy` (~25 MB weniger, Software-
 Rasterung). Selbst messen: `grep VmRSS /proc/$(pgrep -x markdown-easy)/status`.
 Benchmark wiederholen: `cargo test --release -- --ignored --nocapture bench_render`.
+
+## Rendering: GPU oder Software?
+
+`MARKDOWN_EASY_DEBUG=1 markdown-easy` schreibt beim Start eine Zeile wie:
+
+```
+[gpu] Display=:0 GSK-Renderer=GskGLRenderer Vorschau=WebKit
+```
+
+- **GSK-Renderer** ist das, was GTK selbst benutzt: `GskGLRenderer` (GPU über
+  EGL/GLX), `GskCairoRenderer` (Software) oder `GskVulkanRenderer`.
+  GTK wählt GL automatisch, wenn der Treiber es kann; erzwingbar mit
+  `GSK_RENDERER=gl` bzw. `GSK_RENDERER=cairo`.
+- **WebKit** zeichnet in einem eigenen Prozess. Es nutzt EGL/GL, wenn der
+  Treiber es anbietet — auf diesem System mit Mesa/radeonsi also ja. WebGL und
+  Medienwiedergabe sind bewusst **abgeschaltet** (kostet nur Speicher, wird für
+  Markdown nicht gebraucht), ebenso der Seiten-Cache (`CacheModel::DocumentViewer`).
+- Unter `Xvfb` (ohne GPU) steht dort zwangsläufig `GskCairoRenderer`, und WebKit
+  meldet `libEGL warning: DRI3 error` — das ist der erwartete Software-Fall.
 
 ## Kompatibilität
 

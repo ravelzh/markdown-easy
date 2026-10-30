@@ -3,8 +3,8 @@
 mod htmlpreview;
 mod preview;
 mod settings;
-mod viewer;
 mod theme;
+mod viewer;
 mod window;
 mod zoom;
 

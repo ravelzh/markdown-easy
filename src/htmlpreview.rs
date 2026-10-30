@@ -10,7 +10,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk::prelude::*;
-use pulldown_cmark::{html, Event, Options, Parser};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd, html};
 use webkit6::prelude::*;
 
 pub struct HtmlPreview {
@@ -22,6 +22,7 @@ pub struct HtmlPreview {
     /// CSS und Basis-Pfad, die nach dem Laden gesetzt werden sollen.
     style: RefCell<Option<String>>,
     base: RefCell<Option<String>>,
+    dark: Cell<bool>,
     ready: Cell<bool>,
 }
 
@@ -33,6 +34,15 @@ impl HtmlPreview {
         base_uri: Option<String>,
     ) -> Rc<Self> {
         let view = webkit6::WebView::new();
+        // Weniger Speicher: kein Audio/Video, kein WebGL, kein Caching ganzer Seiten.
+        let settings = webkit6::Settings::new();
+        settings.set_enable_media(false);
+        settings.set_enable_webaudio(false);
+        settings.set_enable_webgl(false);
+        view.set_settings(&settings);
+        if let Some(context) = view.context() {
+            context.set_cache_model(webkit6::CacheModel::DocumentViewer);
+        }
         view.set_hexpand(true);
         view.set_vexpand(true);
         if let Ok(color) = gtk::gdk::RGBA::parse(background) {
@@ -45,6 +55,7 @@ impl HtmlPreview {
             pending: RefCell::new(None),
             style: RefCell::new(None),
             base: RefCell::new(None),
+            dark: Cell::new(dark),
             ready: Cell::new(false),
         });
 
@@ -74,7 +85,8 @@ impl HtmlPreview {
             if kind != webkit6::PolicyDecisionType::NavigationAction {
                 return false;
             }
-            let Some(navigation) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() else {
+            let Some(navigation) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>()
+            else {
                 return false;
             };
             let Some(action) = navigation.navigation_action() else {
@@ -89,9 +101,14 @@ impl HtmlPreview {
             let Some(uri) = request.uri() else {
                 return false;
             };
-            if uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("mailto:")
+            if uri.starts_with("http://")
+                || uri.starts_with("https://")
+                || uri.starts_with("mailto:")
             {
-                let _ = gtk::gio::AppInfo::launch_default_for_uri(&uri, gtk::gio::AppLaunchContext::NONE);
+                let _ = gtk::gio::AppInfo::launch_default_for_uri(
+                    &uri,
+                    gtk::gio::AppLaunchContext::NONE,
+                );
                 decision.ignore();
                 return true;
             }
@@ -106,13 +123,7 @@ impl HtmlPreview {
         &self.view
     }
 
-    fn load_shell(
-        &self,
-        dark: bool,
-        background: &str,
-        foreground: &str,
-        base_uri: Option<String>,
-    ) {
+    fn load_shell(&self, dark: bool, background: &str, foreground: &str, base_uri: Option<String>) {
         self.ready.set(false);
         let shell = shell_html(
             &style(dark, background, foreground),
@@ -126,6 +137,7 @@ impl HtmlPreview {
         if let Ok(color) = gtk::gdk::RGBA::parse(background) {
             self.view.set_background_color(&color);
         }
+        self.dark.set(dark);
         let css = style(dark, background, foreground);
         *self.style.borrow_mut() = Some(css.clone());
         // Vor dem ersten Laden gibt es noch kein Dokument: dann genügt der Puffer,
@@ -137,7 +149,7 @@ impl HtmlPreview {
     }
 
     pub fn set_markdown(&self, markdown: &str) {
-        let blocks = to_blocks(markdown);
+        let blocks = to_blocks(markdown, self.dark.get());
         if self.ready.get() {
             self.apply(blocks);
         } else {
@@ -163,7 +175,10 @@ impl HtmlPreview {
     }
 
     pub fn scroll_fraction(&self, fraction: f64) {
-        self.eval(&format!("window.__scrollTo({:.5});", fraction.clamp(0.0, 1.0)));
+        self.eval(&format!(
+            "window.__scrollTo({:.5});",
+            fraction.clamp(0.0, 1.0)
+        ));
     }
 
     fn apply(&self, blocks: Vec<String>) {
@@ -199,13 +214,17 @@ fn options() -> Options {
     options.insert(Options::ENABLE_GFM);
     options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
     options.insert(Options::ENABLE_MATH);
+    // pandoc (Apostrophe) kennt ^hoch^ und ~tief~ ebenfalls.
+    options.insert(Options::ENABLE_SUPERSCRIPT);
+    options.insert(Options::ENABLE_SUBSCRIPT);
     options
 }
 
 /// Zerlegt das Dokument in HTML-Blöcke auf oberster Ebene. Blöcke sind die
 /// Einheit, die beim Tippen ersetzt wird – nur so bleibt der Rest unberührt.
-fn to_blocks(markdown: &str) -> Vec<String> {
+fn to_blocks(markdown: &str, dark: bool) -> Vec<String> {
     let mut blocks = Vec::new();
+    let mut footnotes = Vec::new();
     let mut current: Vec<Event<'_>> = Vec::new();
     let mut depth: i32 = 0;
 
@@ -217,30 +236,142 @@ fn to_blocks(markdown: &str) -> Vec<String> {
         }
         current.push(event);
         if depth <= 0 {
-            push_block(&mut blocks, &mut current);
+            push_block(&mut blocks, &mut footnotes, &mut current, dark);
         }
     }
-    push_block(&mut blocks, &mut current);
+    push_block(&mut blocks, &mut footnotes, &mut current, dark);
+
+    // GitHub/pandoc sammeln Fußnoten am Dokumentende.
+    if !footnotes.is_empty() {
+        blocks.push("<hr>\n".to_string());
+        blocks.append(&mut footnotes);
+    }
     blocks
 }
 
-fn push_block(blocks: &mut Vec<String>, events: &mut Vec<Event<'_>>) {
+fn push_block(
+    blocks: &mut Vec<String>,
+    footnotes: &mut Vec<String>,
+    events: &mut Vec<Event<'_>>,
+    dark: bool,
+) {
     if events.is_empty() {
         return;
     }
+    if let Some(html) = code_block_html(events, dark) {
+        blocks.push(html);
+        events.clear();
+        return;
+    }
+
     let mut html = String::new();
     html::push_html(&mut html, events.drain(..));
-    if !html.trim().is_empty() {
-        blocks.push(html);
+    let html = html.trim_end();
+    if html.is_empty() {
+        return;
     }
+    if html.starts_with("<div class=\"footnote-definition\"") {
+        footnotes.push(format!("{html}\n"));
+    } else {
+        blocks.push(format!("{html}\n"));
+    }
+}
+
+/// Codeblock mit Syntax-Highlighting (syntect, reines Rust).
+fn code_block_html(events: &[Event<'_>], dark: bool) -> Option<String> {
+    let mut iter = events.iter();
+    let Some(Event::Start(Tag::CodeBlock(kind))) = iter.next() else {
+        return None;
+    };
+    let language = match kind {
+        pulldown_cmark::CodeBlockKind::Fenced(info) => {
+            info.split_whitespace().next().unwrap_or("").to_string()
+        }
+        pulldown_cmark::CodeBlockKind::Indented => String::new(),
+    };
+    let mut code = String::new();
+    for event in iter.by_ref() {
+        match event {
+            Event::Text(text) => code.push_str(text),
+            Event::End(TagEnd::CodeBlock) => {
+                let body = if language.is_empty() {
+                    escape_html_text(&code)
+                } else {
+                    highlight_code(&code, &language, dark)
+                };
+                return Some(format!("<pre><code>{body}</code></pre>\n"));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn syntax_set() -> &'static syntect::parsing::SyntaxSet {
+    static SET: std::sync::OnceLock<syntect::parsing::SyntaxSet> = std::sync::OnceLock::new();
+    SET.get_or_init(syntect::parsing::SyntaxSet::load_defaults_newlines)
+}
+
+fn theme_set() -> &'static syntect::highlighting::ThemeSet {
+    static SET: std::sync::OnceLock<syntect::highlighting::ThemeSet> = std::sync::OnceLock::new();
+    SET.get_or_init(syntect::highlighting::ThemeSet::load_defaults)
+}
+
+fn highlight_code(code: &str, language: &str, dark: bool) -> String {
+    use syntect::easy::HighlightLines;
+    use syntect::html::{IncludeBackground, styled_line_to_highlighted_html};
+    use syntect::util::LinesWithEndings;
+
+    let syntaxes = syntax_set();
+    let syntax = syntaxes
+        .find_syntax_by_token(language)
+        .unwrap_or_else(|| syntaxes.find_syntax_plain_text());
+    let themes = theme_set();
+    let theme = themes
+        .themes
+        .get(if dark {
+            "base16-ocean.dark"
+        } else {
+            "InspiredGitHub"
+        })
+        .or_else(|| themes.themes.values().next());
+    let Some(theme) = theme else {
+        return escape_html_text(code);
+    };
+
+    // Ohne IncludeBackground: Hintergrund und Abstände kommen aus unserem CSS,
+    // sonst entstünde ein zweiter Kasten im Codeblock.
+    let mut highlighter = HighlightLines::new(syntax, theme);
+    let mut body = String::with_capacity(code.len() * 4);
+    for line in LinesWithEndings::from(code) {
+        let Ok(ranges) = highlighter.highlight_line(line, syntaxes) else {
+            return escape_html_text(code);
+        };
+        let Ok(html) = styled_line_to_highlighted_html(&ranges[..], IncludeBackground::No) else {
+            return escape_html_text(code);
+        };
+        body.push_str(&html);
+    }
+    format!("<pre><code>{body}</code></pre>\n")
+}
+
+fn escape_html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 // ------------------------------------------------------------- HTML-Hülle
 
 fn shell_html(css: &str, base_uri: &str) -> String {
-    SHELL
-        .replace("$BASE$", base_uri)
-        .replace("$CSS$", css)
+    SHELL.replace("$BASE$", base_uri).replace("$CSS$", css)
 }
 
 const SHELL: &str = r#"<!doctype html>
@@ -377,6 +508,12 @@ table tr:nth-child(2n) td { background: rgba(127,127,127,0.04); }
 img { max-width: 100%; height: auto; }
 input[type="checkbox"] { margin: 0 0.4em 0 0; vertical-align: middle; }
 .markdown-alert { border-left: 4px solid $LINK$; padding-left: 16px; }
+sup, sub { font-size: 0.75em; line-height: 0; }
+sup { vertical-align: super; }
+sub { vertical-align: sub; }
+.footnote-definition { font-size: 0.95em; color: $MUTED$; margin-bottom: 6px; }
+.footnote-definition sup { color: $FG$; }
+pre code span { background: none; }
 hr, table, pre { page-break-inside: avoid; }
 "#;
 
@@ -386,7 +523,7 @@ mod tests {
 
     #[test]
     fn splits_into_top_level_blocks() {
-        let blocks = to_blocks("# Titel\n\nAbsatz\n\n- eins\n- zwei\n");
+        let blocks = to_blocks("# Titel\n\nAbsatz\n\n- eins\n- zwei\n", false);
         assert_eq!(blocks.len(), 3);
         assert!(blocks[0].starts_with("<h1>"));
         assert!(blocks[1].starts_with("<p>"));
@@ -395,14 +532,25 @@ mod tests {
 
     #[test]
     fn table_is_one_block() {
-        let blocks = to_blocks("| a | b |\n|---|---|\n| 1 | 2 |\n");
+        let blocks = to_blocks("| a | b |\n|---|---|\n| 1 | 2 |\n", false);
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].starts_with("<table>"));
     }
 
     #[test]
+    fn code_is_highlighted() {
+        let html = highlight_code("fn main() {\n    println!(\"hi\");\n}\n", "rust", true);
+        assert!(html.contains("color:"), "keine Farben im HTML: {html}");
+        assert_eq!(
+            html.matches("<pre").count(),
+            1,
+            "verschachteltes pre: {html}"
+        );
+    }
+
+    #[test]
     fn frontmatter_is_dropped() {
-        let blocks = to_blocks("---\ntitle: x\n---\n\n# Titel\n");
+        let blocks = to_blocks("---\ntitle: x\n---\n\n# Titel\n", false);
         assert_eq!(blocks.len(), 1);
         assert!(blocks[0].starts_with("<h1>"));
     }
