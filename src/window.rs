@@ -11,8 +11,9 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use sourceview5::prelude::*;
 
-use crate::preview::{PREVIEW_LIMIT_CHARS, Preview};
+use crate::preview::PREVIEW_LIMIT_CHARS;
 use crate::settings::{Settings, ThemeMode, ViewMode};
+use crate::viewer::Viewer;
 use crate::theme;
 use crate::zoom::Zoom;
 
@@ -29,7 +30,7 @@ pub struct Editor {
     view: sourceview5::View,
     editor_scroller: gtk::ScrolledWindow,
     preview_scroller: gtk::ScrolledWindow,
-    preview: Preview,
+    viewer: Viewer,
     mode_buttons: Vec<gtk::ToggleButton>,
     menu_button: gtk::MenuButton,
     menu_popover: gtk::Popover,
@@ -105,12 +106,12 @@ impl Editor {
             .build();
 
         // --- Vorschau --------------------------------------------------------
-        let preview = Preview::new();
+        let viewer = Viewer::new(settings.renderer, theme::dark());
         let preview_scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .hexpand(true)
-            .child(preview.widget())
+            .child(&viewer.widget())
             .build();
         preview_scroller.add_css_class("preview-pane");
 
@@ -308,7 +309,10 @@ impl Editor {
         // --- Zoom ------------------------------------------------------------
         let zoom = Zoom::new(settings.zoom);
         zoom.attach(&view, "zoom-editor", 14.5);
-        zoom.attach(preview.widget(), "zoom-preview", 16.0);
+        // Native Vorschau zoomt über CSS, WebKit über seinen eigenen Faktor.
+        if !viewer.is_web() {
+            zoom.attach(&viewer.widget(), "zoom-preview", 16.0);
+        }
 
         let initial_view = settings.view;
         let initial_theme = settings.theme;
@@ -329,7 +333,7 @@ impl Editor {
             view,
             editor_scroller,
             preview_scroller,
-            preview,
+            viewer,
             mode_buttons,
             menu_button,
             menu_popover,
@@ -362,6 +366,7 @@ impl Editor {
         editor.wire_events();
         editor.build_menu();
         editor.apply_gtk_theme(initial_theme);
+        editor.viewer.set_zoom(editor.zoom.percent());
         editor.refresh_scheme();
         editor.set_view_mode(initial_view, false);
         editor.update_title();
@@ -599,7 +604,7 @@ impl Editor {
 
         self.wire_scroll_sync();
         self.wire_zoom_wheel(&self.view);
-        self.wire_zoom_wheel(self.preview.widget());
+        self.wire_zoom_wheel(&self.viewer.widget());
         self.wire_close();
 
         // Suche
@@ -677,13 +682,13 @@ impl Editor {
             action.set_state(&mode.as_str().to_variant());
         }
         if mode.shows_preview() {
-            self.preview.fit_width();
+            self.viewer.fit_width();
             self.schedule_preview();
         }
         if mode.shows_editor() {
             self.view.grab_focus();
         } else {
-            self.preview.widget().grab_focus();
+            self.viewer.widget().grab_focus();
         }
     }
 
@@ -765,8 +770,8 @@ impl Editor {
                 foreground = style.foreground().map(|color| color.to_string());
             }
         }
-        self.preview
-            .set_palette(background.as_deref(), foreground.as_deref(), dark);
+        self.viewer
+            .set_theme(dark, background.as_deref(), foreground.as_deref());
 
         if std::env::var_os("MARKDOWN_EASY_DEBUG").is_some() {
             eprintln!(
@@ -790,6 +795,10 @@ impl Editor {
             }
             let fraction = ((adj.value() - adj.lower()) / span).clamp(0.0, 1.0);
 
+            if s.viewer.is_web() {
+                s.viewer.scroll_fraction(fraction);
+                return;
+            }
             let preview_adj = s.preview_scroller.vadjustment();
             let preview_span = (preview_adj.upper() - preview_adj.page_size()).max(0.0);
             preview_adj.set_value(preview_adj.lower() + fraction * preview_span);
@@ -895,6 +904,7 @@ impl Editor {
             move |result| match result {
                 Ok(text) => {
                     s.set_text(&text);
+                    s.viewer.set_base_uri(base_uri(&path));
                     mark_recent(&path);
                     s.doc.borrow_mut().path = Some(path.clone());
                     s.update_title();
@@ -980,6 +990,7 @@ impl Editor {
             move || write_atomic(&target, &data),
             move |result| match result {
                 Ok(()) => {
+                    s.viewer.set_base_uri(base_uri(&path));
                     mark_recent(&path);
                     s.doc.borrow_mut().path = Some(path.clone());
                     s.buffer.set_modified(false);
@@ -1271,18 +1282,19 @@ impl Editor {
             return;
         }
         if self.buffer.char_count() as usize > PREVIEW_LIMIT_CHARS {
-            self.preview.set_notice(
+            self.viewer.set_notice(
                 "Vorschau für sehr große Dokumente deaktiviert (über 1,5 Mio. Zeichen).",
             );
             return;
         }
-        self.preview.fit_width();
-        self.preview.render_text(&self.current_text());
+        self.viewer.fit_width();
+        self.viewer.set_markdown(&self.current_text());
     }
 
     // ---------------------------------------------------------------- Status
 
     fn after_zoom(self: &Rc<Self>) {
+        self.viewer.set_zoom(self.zoom.percent());
         self.update_status();
         self.settings.borrow_mut().zoom = self.zoom.level();
         self.settings.borrow_mut().save();
@@ -1360,6 +1372,13 @@ fn recent_files(limit: usize) -> Vec<(String, PathBuf)> {
         })
         .take(limit)
         .collect()
+}
+
+/// Basis-URI für relative Bilder: das Verzeichnis der Datei.
+fn base_uri(path: &Path) -> Option<String> {
+    let directory = path.parent()?;
+    let uri = gio::File::for_path(directory).uri().to_string();
+    Some(if uri.ends_with('/') { uri } else { format!("{uri}/") })
 }
 
 fn mark_recent(path: &Path) {

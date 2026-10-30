@@ -73,6 +73,38 @@ eigenen Themes passen Theme-Name und Portal-Einstellung (`prefer-light`) oft nic
 zusammen. Wechselt das Theme oder `color-scheme`, werden Syntax-Schema und
 Vorschaufarben sofort nachgezogen, ohne Neustart.
 
+## Vorschau: WebKit (Standard) oder nativ
+
+Standard ist die **HTML-Vorschau in WebKitGTK 6.0** – dieselbe Pipeline wie
+Apostrophe: Markdown → HTML → WebKit mit GitHub-CSS. Der Unterschied liegt im
+Update-Pfad:
+
+| | Apostrophe | hier |
+|---|---|---|
+| Konverter | pandoc (Subprozess, Lua-Filter) | `pulldown-cmark` (in-process) |
+| Update | `load_html()` bei jeder Änderung → Dokument neu laden (Flackern, Scrollsprung) | Hülle **einmal** laden, danach `to_blocks()` → JavaScript patcht nur die geänderten Blöcke (`replaceWith`) |
+| Scrollstand | geht beim Neuladen verloren | bleibt erhalten |
+
+Dadurch kommen Eigenschaften dazu, die das `GtkTextView` nicht kann: echte
+Tabellen mit Rahmen, **Bilder** (relative Pfade über die Basis-URI der Datei),
+Links öffnen im Systembrowser, CSS mit `line-height`, `max-width` und
+`border-bottom` unter h1/h2.
+
+Der Preis, gemessen mit derselben Datei (`real.md`):
+
+| Renderer | RSS gesamt |
+|---|---|
+| `renderer=web` (Standard) | **~415 MB** (App 186 + Web-Prozess 182 + Netzwerk 47) |
+| `renderer=native` | **~156 MB** |
+
+Deshalb bleibt die native Darstellung erhalten: umschaltbar über
+`renderer=web|native` in der Konfiguration – sinnvoll für sehr große Dateien
+oder Systeme ohne WebKit. Funktional identisch, nur ohne Bilder, echte Tabellen
+und Zellrahmen.
+
+Was auch mit WebKit fehlt: **Syntax-Highlighting** in Codeblöcken (Apostrophe
+nutzt highlight.js) und **MathJax/KaTeX** (Mathe erscheint als Text).
+
 ## Markdown-Standard: was unterstützt wird
 
 Parser: `pulldown-cmark` 0.13 (CommonMark 0.31.2). Aktivierte Erweiterungen und
@@ -177,6 +209,7 @@ Start automatisch auf `view=editor` bzw. `view=split` migriert.
 | RSS leeres Dokument | 155 MB |
 | RSS 1,8-MB-Dokument | 167 MB |
 | **Apostrophe**, gleiche 1,8-MB-Datei | **275 MB, 36 Threads** (vs. 167 MB, 23 Threads) |
+| Vorschau-Renderer | `web` ≈ 415 MB, `native` ≈ 156 MB (siehe eigener Abschnitt) |
 
 Das Parsen ist nicht der Flaschenhals: 4,5 ms pro Render bei 684 KB passen
 locker in ein 16-ms-Frame, und ab 1,5 Mio. Zeichen schaltet die Vorschau ohnehin
@@ -236,7 +269,7 @@ Schema-Erkennung nach stderr.
 
 ## Bewusste Grenzen (v0.1)
 
-- Bilder: nur Alt-Text mit 🖼-Marker, keine Bildanzeige.
+- Bilder: mit `renderer=web` sichtbar, nativ nur Alt-Text mit 🖼-Marker.
 - Nackte URLs werden nicht automatisch verlinkt (Parser-Limit).
 - Rohes HTML wird verworfen statt gerendert.
 - Fußnoten stehen an der Stelle der Quelle, nicht gesammelt am Dokumentende.
@@ -267,7 +300,9 @@ inklusive Fractional-Scaling.
 ```
 src/main.rs      GApplication, globale Kürzel, --version
 src/window.rs    Fenster, Aktionen, Dokument-Lebenszyklus, Thread-I/O
-src/preview.rs   Markdown → Zeilen/Runs → Puffer-Patch
+src/htmlpreview.rs HTML-Vorschau: Blöcke, WebKit-Hülle, CSS, JS-Patch
+src/viewer.rs    Umschalter web/nativ
+src/preview.rs   native Darstellung: Markdown → Zeilen/Runs → Puffer-Patch
 src/zoom.rs      Zoom-Stufen, CSS-Provider je View
 src/settings.rs  config.ini in $XDG_CONFIG_HOME/markdown-easy
 src/theme.rs     App-CSS, Theme-Erkennung hell/dunkel, Live-Wechsel

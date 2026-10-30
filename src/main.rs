@@ -1,7 +1,9 @@
 //! Einstiegspunkt: GApplication-Lifecycle, CSS, globale Tastenkürzel.
 
+mod htmlpreview;
 mod preview;
 mod settings;
+mod viewer;
 mod theme;
 mod window;
 mod zoom;

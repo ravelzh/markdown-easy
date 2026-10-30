@@ -1,6 +1,6 @@
 [package]
 name = "markdown-easy"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Markdown Easy — minimaler, schneller Markdown-Editor für Linux Mint (GTK4 + GtkSourceView, kein WebView)"
@@ -11,8 +11,11 @@ license = "MIT"
 # Feature-Pins = Mindestversion (4.12 / 5.2): breiter nutzbar, keine 4.14-APIs nötig.
 gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
 sourceview5 = { version = "0.11", features = ["v5_2"] }
-# Nur der Parser, kein HTML-Renderer: die Vorschau rendert nativ in GTK.
-pulldown-cmark = { version = "0.13", default-features = false }
+# Markdown-Parser: erzeugt sowohl die native Darstellung als auch HTML.
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+# HTML-Vorschau in WebKitGTK 6.0 (GTK4) – dieselbe Pipeline wie Apostrophe.
+webkit6 = "0.6"
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 [profile.release]
 opt-level = 3

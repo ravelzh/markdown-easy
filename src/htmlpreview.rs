@@ -1,0 +1,409 @@
+//! HTML-Vorschau in einer WebKitGTK-6.0-WebView.
+//!
+//! Das ist die Pipeline, die Apostrophe verwendet (Markdown → HTML → WebKit mit
+//! GitHub-CSS) – mit einem Unterschied: Apostrophe ruft bei jeder Änderung
+//! `load_html` auf und lädt das Dokument neu (daher das Flackern und der
+//! Scrollsprung). Hier wird die Hülle genau einmal geladen und danach werden nur
+//! die geänderten Blöcke per JavaScript ersetzt.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use gtk::prelude::*;
+use pulldown_cmark::{html, Event, Options, Parser};
+use webkit6::prelude::*;
+
+pub struct HtmlPreview {
+    view: webkit6::WebView,
+    /// Zuletzt gerenderte Blöcke (für den Vergleich im JS).
+    blocks: RefCell<Vec<String>>,
+    /// Blöcke, die auf das Ende des ersten Ladevorgangs warten.
+    pending: RefCell<Option<Vec<String>>>,
+    /// CSS und Basis-Pfad, die nach dem Laden gesetzt werden sollen.
+    style: RefCell<Option<String>>,
+    base: RefCell<Option<String>>,
+    ready: Cell<bool>,
+}
+
+impl HtmlPreview {
+    pub fn create(
+        dark: bool,
+        background: &str,
+        foreground: &str,
+        base_uri: Option<String>,
+    ) -> Rc<Self> {
+        let view = webkit6::WebView::new();
+        view.set_hexpand(true);
+        view.set_vexpand(true);
+        if let Ok(color) = gtk::gdk::RGBA::parse(background) {
+            view.set_background_color(&color);
+        }
+
+        let preview = Rc::new(HtmlPreview {
+            view,
+            blocks: RefCell::new(Vec::new()),
+            pending: RefCell::new(None),
+            style: RefCell::new(None),
+            base: RefCell::new(None),
+            ready: Cell::new(false),
+        });
+
+        // Erster Ladevorgang beendet: aufgelaufene Blöcke einsetzen.
+        let weak = Rc::downgrade(&preview);
+        preview.view.connect_load_changed(move |_, event| {
+            if event == webkit6::LoadEvent::Finished
+                && let Some(preview) = weak.upgrade()
+            {
+                preview.ready.set(true);
+                if let Some(css) = preview.style.borrow().clone() {
+                    let payload = serde_json::to_string(&css).unwrap_or_default();
+                    preview.eval(&format!("window.__setStyle({payload});"));
+                }
+                if let Some(base) = preview.base.borrow().clone() {
+                    let payload = serde_json::to_string(&base).unwrap_or_default();
+                    preview.eval(&format!("document.querySelector('base').href = {payload};"));
+                }
+                if let Some(blocks) = preview.pending.borrow_mut().take() {
+                    preview.apply(blocks);
+                }
+            }
+        });
+
+        // Links im Systembrowser öffnen statt in der Vorschau zu navigieren.
+        preview.view.connect_decide_policy(|_, decision, kind| {
+            if kind != webkit6::PolicyDecisionType::NavigationAction {
+                return false;
+            }
+            let Some(navigation) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() else {
+                return false;
+            };
+            let Some(action) = navigation.navigation_action() else {
+                return false;
+            };
+            if !action.is_user_gesture() {
+                return false;
+            }
+            let Some(request) = action.request() else {
+                return false;
+            };
+            let Some(uri) = request.uri() else {
+                return false;
+            };
+            if uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("mailto:")
+            {
+                let _ = gtk::gio::AppInfo::launch_default_for_uri(&uri, gtk::gio::AppLaunchContext::NONE);
+                decision.ignore();
+                return true;
+            }
+            false
+        });
+
+        preview.load_shell(dark, background, foreground, base_uri);
+        preview
+    }
+
+    pub fn widget(&self) -> &webkit6::WebView {
+        &self.view
+    }
+
+    fn load_shell(
+        &self,
+        dark: bool,
+        background: &str,
+        foreground: &str,
+        base_uri: Option<String>,
+    ) {
+        self.ready.set(false);
+        let shell = shell_html(
+            &style(dark, background, foreground),
+            base_uri.as_deref().unwrap_or("file:///"),
+        );
+        self.view.load_html(&shell, Some("file:///"));
+    }
+
+    /// Farben/Theme wechseln, ohne die Blöcke neu zu setzen.
+    pub fn set_theme(&self, dark: bool, background: &str, foreground: &str) {
+        if let Ok(color) = gtk::gdk::RGBA::parse(background) {
+            self.view.set_background_color(&color);
+        }
+        let css = style(dark, background, foreground);
+        *self.style.borrow_mut() = Some(css.clone());
+        // Vor dem ersten Laden gibt es noch kein Dokument: dann genügt der Puffer,
+        // der beim load-finished angewendet wird.
+        if self.ready.get() {
+            let payload = serde_json::to_string(&css).unwrap_or_default();
+            self.eval(&format!("window.__setStyle({payload});"));
+        }
+    }
+
+    pub fn set_markdown(&self, markdown: &str) {
+        let blocks = to_blocks(markdown);
+        if self.ready.get() {
+            self.apply(blocks);
+        } else {
+            *self.pending.borrow_mut() = Some(blocks);
+        }
+    }
+
+    /// Basis-Pfad für relative Bilder setzen (ohne die Blöcke neu zu setzen).
+    pub fn set_base_uri(&self, base_uri: Option<String>) {
+        let Some(base) = base_uri else {
+            return;
+        };
+        *self.base.borrow_mut() = Some(base.clone());
+        if self.ready.get() {
+            let payload = serde_json::to_string(&base).unwrap_or_default();
+            self.eval(&format!("document.querySelector('base').href = {payload};"));
+        }
+    }
+
+    pub fn set_zoom(&self, percent: i32) {
+        // WebKit-Zoom ist ein Faktor (1.0 = 100 %), kein Stufenindex.
+        self.view.set_zoom_level(percent as f64 / 100.0);
+    }
+
+    pub fn scroll_fraction(&self, fraction: f64) {
+        self.eval(&format!("window.__scrollTo({:.5});", fraction.clamp(0.0, 1.0)));
+    }
+
+    fn apply(&self, blocks: Vec<String>) {
+        let payload = serde_json::to_string(&blocks).unwrap_or_else(|_| "[]".to_string());
+        self.eval(&format!("window.__patch({payload});"));
+        *self.blocks.borrow_mut() = blocks;
+    }
+
+    fn eval(&self, script: &str) {
+        let debug = std::env::var_os("MARKDOWN_EASY_DEBUG").is_some();
+        self.view.evaluate_javascript(
+            script,
+            None,
+            None,
+            gtk::gio::Cancellable::NONE,
+            move |result| {
+                if debug && let Err(error) = result {
+                    eprintln!("[js] Fehler: {error}");
+                }
+            },
+        );
+    }
+}
+
+// --------------------------------------------------------------- Markdown
+
+fn options() -> Options {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    options.insert(Options::ENABLE_GFM);
+    options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
+    options.insert(Options::ENABLE_MATH);
+    options
+}
+
+/// Zerlegt das Dokument in HTML-Blöcke auf oberster Ebene. Blöcke sind die
+/// Einheit, die beim Tippen ersetzt wird – nur so bleibt der Rest unberührt.
+fn to_blocks(markdown: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut current: Vec<Event<'_>> = Vec::new();
+    let mut depth: i32 = 0;
+
+    for event in Parser::new_ext(markdown, options()) {
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+        current.push(event);
+        if depth <= 0 {
+            push_block(&mut blocks, &mut current);
+        }
+    }
+    push_block(&mut blocks, &mut current);
+    blocks
+}
+
+fn push_block(blocks: &mut Vec<String>, events: &mut Vec<Event<'_>>) {
+    if events.is_empty() {
+        return;
+    }
+    let mut html = String::new();
+    html::push_html(&mut html, events.drain(..));
+    if !html.trim().is_empty() {
+        blocks.push(html);
+    }
+}
+
+// ------------------------------------------------------------- HTML-Hülle
+
+fn shell_html(css: &str, base_uri: &str) -> String {
+    SHELL
+        .replace("$BASE$", base_uri)
+        .replace("$CSS$", css)
+}
+
+const SHELL: &str = r#"<!doctype html>
+<html><head><meta charset="utf-8">
+<base href="$BASE$">
+<style id="style">$CSS$</style>
+</head>
+<body>
+<article id="document"></article>
+<script>
+let previous = [];
+window.__patch = function (blocks) {
+  const root = document.getElementById('document');
+  for (let i = 0; i < blocks.length; i++) {
+    if (previous[i] === blocks[i]) continue;
+    const node = root.children[i];
+    if (!node) {
+      root.insertAdjacentHTML('beforeend', blocks[i]);
+      continue;
+    }
+    const holder = document.createElement('div');
+    holder.innerHTML = blocks[i];
+    node.replaceWith(...holder.childNodes);
+  }
+  while (root.children.length > blocks.length) {
+    root.lastElementChild.remove();
+  }
+  previous = blocks;
+};
+window.__scrollTo = function (fraction) {
+  const max = document.documentElement.scrollHeight - window.innerHeight;
+  window.scrollTo(0, Math.max(0, max * fraction));
+};
+window.__setStyle = function (css) {
+  document.getElementById('style').textContent = css;
+};
+</script>
+</body></html>"#;
+
+fn style(dark: bool, background: &str, foreground: &str) -> String {
+    let (muted, border, code_bg, link, quote_border) = if dark {
+        (
+            "rgba(255,255,255,0.62)",
+            "rgba(255,255,255,0.14)",
+            "rgba(255,255,255,0.08)",
+            "#78aeed",
+            "rgba(255,255,255,0.22)",
+        )
+    } else {
+        (
+            "#5c6066",
+            "rgba(0,0,0,0.10)",
+            "rgba(0,0,0,0.055)",
+            "#1c71d8",
+            "rgba(0,0,0,0.20)",
+        )
+    };
+
+    TEMPLATE
+        .replace("$BG$", background)
+        .replace("$FG$", foreground)
+        .replace("$MUTED$", muted)
+        .replace("$BORDER$", border)
+        .replace("$CODEBG$", code_bg)
+        .replace("$LINK$", link)
+        .replace("$QUOTEBORDER$", quote_border)
+}
+
+/// GitHub-CSS-Werte (wie Apostrophes base.css), eigenständig geschrieben.
+const TEMPLATE: &str = r#"
+* { box-sizing: border-box; }
+html, body { margin: 0; padding: 0; background: $BG$; color: $FG$; }
+body {
+  font-family: sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+article {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 40px 24px 64px 24px;
+  overflow-wrap: break-word;
+}
+h1, h2, h3, h4, h5, h6 { font-weight: 600; line-height: 1.25; margin: 0; }
+h1 { font-size: 2em; margin-top: 24px; padding-bottom: .25em; border-bottom: 1px solid $BORDER$; }
+h2 { font-size: 1.5em; margin-top: 22px; padding-bottom: .25em; border-bottom: 1px solid $BORDER$; }
+h3 { font-size: 1.25em; margin-top: 20px; margin-bottom: 8px; }
+h4 { font-size: 1.1em; margin-top: 18px; margin-bottom: 6px; }
+h5 { font-size: 0.95em; margin-top: 16px; margin-bottom: 6px; }
+h6 { font-size: 0.85em; margin-top: 16px; margin-bottom: 6px; color: $MUTED$; }
+p { margin: 0 0 12px 0; }
+a { color: $LINK$; text-decoration: none; }
+a:hover { text-decoration: underline; }
+strong { font-weight: 600; }
+hr { border: 0; height: 2px; background: $BORDER$; margin: 24px 0; }
+blockquote {
+  margin: 14px 0 12px 0;
+  padding: 0 0 0 16px;
+  border-left: 4px solid $QUOTEBORDER$;
+  color: $MUTED$;
+}
+blockquote > :last-child { margin-bottom: 0; }
+ul, ol { margin: 0 0 12px 0; padding-left: 1.75em; }
+li { margin-top: 4px; }
+li > p { margin-bottom: 8px; }
+li::marker { color: $MUTED$; }
+code, kbd, samp {
+  font-family: monospace;
+  font-size: 0.875em;
+  background: $CODEBG$;
+  border-radius: 4px;
+  padding: 0.15em 0.35em;
+}
+pre {
+  background: $CODEBG$;
+  border-radius: 6px;
+  padding: 14px 16px;
+  margin: 12px 0;
+  overflow-x: auto;
+  line-height: 1.45;
+}
+pre code { background: none; padding: 0; font-size: 0.875em; }
+table {
+  border-collapse: collapse;
+  margin: 14px 0;
+  font-size: 0.95em;
+  display: block;
+  overflow-x: auto;
+}
+th, td { border: 1px solid $BORDER$; padding: 6px 12px; }
+th { font-weight: 600; background: $CODEBG$; }
+table tr:nth-child(2n) td { background: rgba(127,127,127,0.04); }
+img { max-width: 100%; height: auto; }
+input[type="checkbox"] { margin: 0 0.4em 0 0; vertical-align: middle; }
+.markdown-alert { border-left: 4px solid $LINK$; padding-left: 16px; }
+hr, table, pre { page-break-inside: avoid; }
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_into_top_level_blocks() {
+        let blocks = to_blocks("# Titel\n\nAbsatz\n\n- eins\n- zwei\n");
+        assert_eq!(blocks.len(), 3);
+        assert!(blocks[0].starts_with("<h1>"));
+        assert!(blocks[1].starts_with("<p>"));
+        assert!(blocks[2].starts_with("<ul>"));
+    }
+
+    #[test]
+    fn table_is_one_block() {
+        let blocks = to_blocks("| a | b |\n|---|---|\n| 1 | 2 |\n");
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].starts_with("<table>"));
+    }
+
+    #[test]
+    fn frontmatter_is_dropped() {
+        let blocks = to_blocks("---\ntitle: x\n---\n\n# Titel\n");
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].starts_with("<h1>"));
+    }
+}

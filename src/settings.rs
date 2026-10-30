@@ -71,6 +71,32 @@ impl ViewMode {
     }
 }
 
+/// Wer rendert die Vorschau?
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Renderer {
+    /// HTML in WebKitGTK (wie Apostrophe) – volle CSS-Treue.
+    Web,
+    /// Natives GtkTextView – weniger Speicher, keine Bilder.
+    Native,
+}
+
+impl Renderer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Renderer::Web => "web",
+            Renderer::Native => "native",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "web" | "html" | "webkit" => Some(Renderer::Web),
+            "native" | "gtk" => Some(Renderer::Native),
+            _ => None,
+        }
+    }
+}
+
 /// Design: dem System folgen oder es erzwingen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeMode {
@@ -116,6 +142,7 @@ pub struct Settings {
     pub zoom: usize,
     pub view: ViewMode,
     pub theme: ThemeMode,
+    pub renderer: Renderer,
     pub width: i32,
     pub height: i32,
     pub paned: i32,
@@ -131,6 +158,7 @@ impl Settings {
             // Beim Öffnen eines Dokuments startet Markdown Easy in der Ansicht.
             view: ViewMode::Viewer,
             theme: ThemeMode::System,
+            renderer: Renderer::Web,
             width: 1180,
             height: 820,
             paned: 620,
@@ -174,6 +202,10 @@ impl Settings {
             .get("theme")
             .and_then(ThemeMode::parse)
             .unwrap_or(settings.theme);
+        settings.renderer = settings
+            .get("renderer")
+            .and_then(Renderer::parse)
+            .unwrap_or(settings.renderer);
         settings.width = settings
             .get_i32("width")
             .unwrap_or(settings.width)
@@ -190,6 +222,7 @@ impl Settings {
         self.store("zoom", self.zoom.to_string());
         self.store("view", self.view.as_str().to_string());
         self.store("theme", self.theme.as_str().to_string());
+        self.store("renderer", self.renderer.as_str().to_string());
         self.store("width", self.width.to_string());
         self.store("height", self.height.to_string());
         self.store("paned", self.paned.to_string());
