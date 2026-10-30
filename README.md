@@ -42,9 +42,9 @@ Zwei bewusste Entscheidungen:
 
 Beim Öffnen einer Datei startet Markdown Easy in der **Ansicht** (nur Vorschau).
 In der Kopfleiste schaltet ein Dreifach-Umschalter zwischen **Editor**, **Beide**
-und **Ansicht**; `F9` schaltet durch, die Wahl wird gespeichert. Ein leeres
-Dokument (Start ohne Datei, `Ctrl+N`) beginnt immer im Editor — in der Vorschau
-gäbe es nichts zu tippen.
+und **Ansicht**; `F9` schaltet durch, `Ctrl+1` / `Ctrl+2` / `Ctrl+3` wählen direkt.
+Die Wahl wird gespeichert. Ein leeres Dokument (Start ohne Datei, `Ctrl+N`)
+beginnt immer im Editor — in der Vorschau gäbe es nichts zu tippen.
 
 Rechts daneben steht der Design-Knopf: **System**, **Hell** oder **Dunkel**.
 „System" folgt dem Theme, „Hell"/„Dunkel" erzwingen die Variante (über
@@ -121,6 +121,8 @@ docker run --rm -v "$PWD":/src:ro -w /work markdown-dev bash -c 'cp -r /src/. /w
 | `Ctrl+N` / `Ctrl+O` / `Ctrl+S` / `Ctrl+Shift+S` | Neu / Öffnen / Speichern / Speichern unter |
 | `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom (auch `Ctrl`+Mausrad) |
 | `F9` | Ansicht durchschalten (Editor → Beide → Ansicht) |
+| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | Ansicht direkt: Editor / Beide / Ansicht |
+| `Ctrl+T` | Design durchschalten: System → Dunkel → Hell |
 | `F11` | Vollbild |
 | `Ctrl+Q` | Beenden (mit Rückfrage bei Änderungen) |
 

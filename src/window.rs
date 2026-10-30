@@ -153,10 +153,7 @@ impl Editor {
         // Design: System / Hell / Dunkel
         let theme_menu = gio::Menu::new();
         for mode in ThemeMode::ALL {
-            theme_menu.append(
-                Some(mode.label()),
-                Some(&format!("win.theme-mode::{}", mode.as_str())),
-            );
+            theme_menu.append_item(&menu_item(mode.label(), "win.theme-mode", mode.as_str()));
         }
         let theme_button = gtk::MenuButton::builder()
             .label(settings.theme.label())
@@ -167,17 +164,15 @@ impl Editor {
         // Menü mit Ansicht- und Design-Einträgen
         let view_section = gio::Menu::new();
         for mode in ViewMode::ALL {
-            view_section.append(
-                Some(mode.label()),
-                Some(&format!("win.view-mode::{}", mode.as_str())),
-            );
+            view_section.append_item(&menu_item(mode.label(), "win.view-mode", mode.as_str()));
         }
         let theme_section = gio::Menu::new();
         for mode in ThemeMode::ALL {
-            theme_section.append(
-                Some(&format!("Design: {}", mode.label())),
-                Some(&format!("win.theme-mode::{}", mode.as_str())),
-            );
+            theme_section.append_item(&menu_item(
+                &format!("Design: {}", mode.label()),
+                "win.theme-mode",
+                mode.as_str(),
+            ));
         }
         let view_menu = gio::Menu::new();
         view_menu.append_section(None, &view_section);
@@ -385,6 +380,31 @@ impl Editor {
                 };
                 action.set_state(&mode.as_str().to_variant());
                 s.set_theme_mode(mode);
+            });
+        }
+        self.window.add_action(&action);
+
+        for (name, mode) in [
+            ("view-editor", ViewMode::Editor),
+            ("view-split", ViewMode::Split),
+            ("view-viewer", ViewMode::Viewer),
+        ] {
+            let action = gio::SimpleAction::new(name, None);
+            let s = self.clone();
+            action.connect_activate(move |_, _| s.set_view_mode(mode, true));
+            self.window.add_action(&action);
+        }
+
+        let action = gio::SimpleAction::new("theme-cycle", None);
+        {
+            let s = self.clone();
+            action.connect_activate(move |_, _| {
+                let next = match s.theme_mode.get() {
+                    ThemeMode::System => ThemeMode::Dark,
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light => ThemeMode::System,
+                };
+                s.set_theme_mode(next);
             });
         }
         self.window.add_action(&action);
@@ -886,6 +906,15 @@ impl Editor {
 
 // ------------------------------------------------------------- Hilfsfunktionen
 
+/// Menüeintrag mit Aktion und Zielwert als Attribute – nicht über die
+/// `action::ziel`-Kurzschreibweise, damit kein GVariant-Text geparst wird.
+fn menu_item(label: &str, action: &str, target: &str) -> gio::MenuItem {
+    let item = gio::MenuItem::new(Some(label), None);
+    item.set_attribute_value("action", Some(&action.to_variant()));
+    item.set_attribute_value("target", Some(&target.to_variant()));
+    item
+}
+
 fn set_prefer_dark(settings: &gtk::Settings, dark: bool) {
     if settings.is_gtk_application_prefer_dark_theme() != dark {
         settings.set_gtk_application_prefer_dark_theme(dark);
@@ -1004,4 +1033,22 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = handle.sync_all();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_item_carries_action_and_string_target() {
+        let item = menu_item("Ansicht", "win.view-mode", "viewer");
+        let action = item
+            .attribute_value("action", None)
+            .and_then(|value| value.get::<String>());
+        let target = item
+            .attribute_value("target", None)
+            .and_then(|value| value.get::<String>());
+        assert_eq!(action.as_deref(), Some("win.view-mode"));
+        assert_eq!(target.as_deref(), Some("viewer"));
+    }
 }
