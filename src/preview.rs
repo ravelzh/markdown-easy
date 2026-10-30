@@ -660,6 +660,35 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Benchmark: cargo test --release -- --ignored --nocapture"]
+    fn bench_render() {
+        let files = [
+            ("/tmp/mdtest/demo.md", 200),
+            ("/tmp/mdtest/mid.md", 10),
+            ("/tmp/mdtest/big.md", 5),
+        ];
+        for (path, runs) in files {
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+            // Aufwärmen
+            std::hint::black_box(render(&text).len());
+            let start = std::time::Instant::now();
+            for _ in 0..runs {
+                std::hint::black_box(render(&text));
+            }
+            let per_run = start.elapsed() / runs;
+            println!(
+                "{:<22} {:>6.1} KB  {:>6.3} ms/Render  ({:.1} MB/s)",
+                path.rsplit('/').next().unwrap_or(path),
+                text.len() as f64 / 1024.0,
+                per_run.as_secs_f64() * 1000.0,
+                (text.len() as f64 / 1e6) / per_run.as_secs_f64()
+            );
+        }
+    }
+
+    #[test]
     fn soft_break_joins_with_space() {
         let lines = render("ein\nzwei\n");
         assert_eq!(lines.len(), 1);

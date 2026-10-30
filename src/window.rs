@@ -572,7 +572,6 @@ impl Editor {
     fn wire_events(self: &Rc<Self>) {
         let s = self.clone();
         self.buffer.connect_changed(move |_| {
-            s.update_status();
             s.schedule_preview();
         });
 
@@ -1015,6 +1014,8 @@ impl Editor {
         let s = self.clone();
         glib::timeout_add_local_once(Duration::from_millis(16), move || {
             s.preview_pending.set(false);
+            // Status und Vorschau teilen sich einen Takt (max. 60x/s statt pro Tastendruck).
+            s.update_status();
             s.refresh_preview();
         });
     }

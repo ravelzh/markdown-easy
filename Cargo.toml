@@ -8,8 +8,9 @@ license = "MIT"
 
 [dependencies]
 # Reines GTK4, bewusst ohne libadwaita: Mint-Y für GTK4 bleibt damit intakt.
-gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
-sourceview5 = { version = "0.11", features = ["v5_12"] }
+# Feature-Pins = Mindestversion (4.12 / 5.2): breiter nutzbar, keine 4.14-APIs nötig.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_12"] }
+sourceview5 = { version = "0.11", features = ["v5_2"] }
 # Nur der Parser, kein HTML-Renderer: die Vorschau rendert nativ in GTK.
 pulldown-cmark = { version = "0.13", default-features = false }
 

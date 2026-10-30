@@ -29,7 +29,7 @@ Ohne Skript: `cargo build --release && ./target/release/markdown-easy datei.md`.
 
 | Option | Speicher / Start | Zoom | Systemintegration | Urteil |
 |---|---|---|---|---|
-| **GTK4 + GtkSourceView** (gewählt) | ~155 MB RSS, <0,3 s Start | `font-size` per CSS je View | System-Theme, IME, a11y, Wayland automatisch | ✔ |
+| **GTK4 + GtkSourceView** (gewählt) | ~155 MB RSS, ~0,4 s Start | `font-size` per CSS je View | System-Theme, IME, a11y, Wayland automatisch | ✔ |
 | GTK4 + WebKit-Preview (Apostrophe-Ansatz) | +150–300 MB, HTML-Neuparse je Tastendruck | indirekt (JS/CSS-Inject) | wie oben | ✘ Ursache für Flackern |
 | iced / egui / wgpu + eigener Textrenderer | am wenigsten RAM, meiste Kontrolle | volle Kontrolle | keine IME-/a11y-Integration, Wochen Arbeit | ✘ für einen Notiz-Editor |
 | Tauri / Electron | 200–400 MB, Node-Runtime | einfach | fremd im System | ✘ |
@@ -108,16 +108,45 @@ Start automatisch auf `view=editor` bzw. `view=split` migriert.
 
 ## Gemessen (Zielsystem: Ryzen AI 9 HX 370 / Radeon 890M, Mint 22.3, Release)
 
-| Szenario | GL-Renderer (Standard) | `GSK_RENDERER=cairo` |
-|---|---|---|
-| leeres Dokument | 155 MB | 127 MB |
-| 1,8 MB Markdown (Vorschau ab 1,5 Mio. Zeichen aus) | 169 MB | 160 MB |
+| Kennzahl | Wert |
+|---|---|
+| Vorschau-Render, 0,4 KB | 0,008 ms |
+| Vorschau-Render, 684 KB | 4,5 ms (156 MB/s) |
+| Vorschau-Render, 1,8 MB | 9,5 ms (194 MB/s) |
+| Start bis Fenster sichtbar | 385 ms (3 Läufe: 374–398 ms) |
+| RSS leeres Dokument | 155 MB |
+| RSS 1,8-MB-Dokument | 167 MB |
+| **Apostrophe**, gleiche 1,8-MB-Datei | **275 MB, 36 Threads** (vs. 167 MB, 23 Threads) |
 
-Binary 948 KB, Release-Build ~66 s. Die GTK4-Basis (GTK, GtkSourceView-Sprachdateien,
-Fonts, Mesa) dominiert; das Dokument selbst kostet ~2–3× seiner Dateigröße.
-Wer RAM spart: `GSK_RENDERER=cairo markdown-easy` (~25 MB weniger, Software-Rasterung,
-etwas weniger flüssiges Scrollen). Selbst messen:
-`grep VmRSS /proc/$(pgrep -x markdown-easy)/status`.
+Das Parsen ist nicht der Flaschenhals: 4,5 ms pro Render bei 684 KB passen
+locker in ein 16-ms-Frame, und ab 1,5 Mio. Zeichen schaltet die Vorschau ohnehin
+ab. Die GTK4-Basis (GTK, GtkSourceView-Sprachdateien, Fonts, Mesa) dominiert den
+Speicher; das Dokument kostet ~2–3× seiner Dateigröße.
+
+Wer RAM spart: `GSK_RENDERER=cairo markdown-easy` (~25 MB weniger, Software-
+Rasterung). Selbst messen: `grep VmRSS /proc/$(pgrep -x markdown-easy)/status`.
+Benchmark wiederholen: `cargo test --release -- --ignored --nocapture bench_render`.
+
+## Kompatibilität
+
+| Bereich | Stand |
+|---|---|
+| Laufzeit-Anforderung | **GTK ≥ 4.12, GtkSourceView ≥ 5.2** (Feature-Pins `v4_12` / `v5_2`; keine 4.14-APIs im Code) |
+| Getestet | Mint 22.3, GTK 4.14.5 / GSV 5.12, Cinnamon/X11, HiDPI 2× |
+| Wayland | kein X11-Aufruf im Code, Backend wählt GDK (`GDK_BACKEND=wayland`) |
+| Architektur | x86_64 verifiziert; Rust + GTK bauen auch auf arm64 |
+| Andere OS | GTK4 existiert für Windows/macOS; der Renderer (`preview::render`) ist GTK-frei testbar, UI-Schicht nicht portiert |
+| Paketierung | `.desktop` + MIME (`text/markdown`), Startmenü-Eintrag; kein Flatpak-Manifest |
+
+Bewusst **nicht** optimiert (Kosten/Nutzen):
+
+- **Inkrementelles Parsen** je Block: bei 1,8 MB spart es ~8 ms pro Tastendruck —
+  unter der 16-ms-Grenze und oberhalb 1,5 Mio. Zeichen ist die Vorschau aus.
+- **Streaming-Speichern**: beim Speichern entsteht eine transiente Kopie des Texts
+  (kein Dauerzustand); atomar per `tmp`+`fsync`+`rename` ist wichtiger.
+- **Sprachmanager beschneiden**: GtkSourceView scannt beim Start alle
+  Sprachdefinitionen — das kostet Startzeit und RSS, abschaltbar nur ohne
+  Syntax-Highlighting.
 
 Build ohne Dev-Pakete im Host verifizieren:
 
