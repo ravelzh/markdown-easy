@@ -1,0 +1,25 @@
+[package]
+name = "markdown-easy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Markdown Easy — minimaler, schneller Markdown-Editor für Linux Mint (GTK4 + GtkSourceView, kein WebView)"
+license = "MIT"
+
+[dependencies]
+# Reines GTK4, bewusst ohne libadwaita: Mint-Y für GTK4 bleibt damit intakt.
+gtk = { package = "gtk4", version = "0.11", features = ["v4_14"] }
+sourceview5 = { version = "0.11", features = ["v5_12"] }
+# Nur der Parser, kein HTML-Renderer: die Vorschau rendert nativ in GTK.
+pulldown-cmark = { version = "0.13", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+# Typcheck-Iteration bleibt schnell, weil die GTK-Bindings vorkompiliert werden.
+[profile.dev.package."*"]
+opt-level = 2
