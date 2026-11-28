@@ -1,1088 +1,1021 @@
-//! Native Markdown-Vorschau.
+//! Einheitliche Markdown-Vorschau auf Basis von WebKitGTK 6.0.
 //!
-//! Kein WebView, kein HTML: `pulldown-cmark` liefert Events, die hier zu
-//! `Line`-Strukturen (Text + Inline-Runs + Blockstil) werden. Der GtkTextBuffer
-//! wird zeilenweise gepatcht: gemeinsames Präfix und Suffix bleiben stehen,
-//! nur der geänderte Mittelteil wird ersetzt. Das ist O(Änderung) statt
-//! O(Dokument) und eliminiert das Flackern, das Reload-basierte Vorschauen
-//! (WebKit) erzeugen.
+//! KISS-Prinzip: genau ein Vorschau-Backend, verzögert gebaut (erst beim ersten
+//! Einblenden der Vorschau – wer nur im Quelltext editiert, zahlt 0 MB WebKit).
+//! Die HTML-Hülle wird einmalig geladen; danach ersetzt JavaScript nur geänderte
+//! Top-Level-Blöcke (`div.md-block`), wodurch weder Flackern noch Scrollsprünge
+//! entstehen.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
 
-use gtk::pango;
 use gtk::prelude::*;
-use pulldown_cmark::{
-    Alignment, BlockQuoteKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
-};
+use webkit6::prelude::*;
 
-use crate::theme;
+use crate::markdown::{BlockHtml, Heading, extract_headings, render};
 
-/// Ab dieser Größe wird die Live-Vorschau abgeschaltet (Parsing wäre teurer als der Nutzen).
-pub const PREVIEW_LIMIT_CHARS: usize = 3_000_000;
+type FileCallback = Rc<RefCell<Option<Box<dyn Fn(PathBuf)>>>>;
+type SearchCountCallback = Rc<RefCell<Option<Box<dyn Fn(Option<u32>)>>>>;
 
-/// Maximale Textbreite der Vorschau in Pixeln (≈ 47 Zeichen bei 16 px).
-const CONTENT_WIDTH: i32 = 760;
-
-const BOLD: u8 = 1;
-const ITALIC: u8 = 2;
-const STRIKE: u8 = 4;
-const CODE: u8 = 8;
-const LINK: u8 = 16;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Block {
-    Para,
-    H1,
-    H2,
-    H3,
-    H4,
-    H5,
-    H6,
-    Quote,
-    Code,
-    Item,
-    Rule,
-    HeadingRule,
-    TableHead,
-    TableRow,
+struct WebInner {
+    view: webkit6::WebView,
+    settings: webkit6::Settings,
+    ready: Cell<bool>,
+    pending_blocks: RefCell<Option<Vec<BlockHtml>>>,
+    pending_style: RefCell<Option<String>>,
+    pending_base: RefCell<Option<String>>,
+    pending_anchor: RefCell<Option<String>>,
+    pending_scroll: Cell<Option<(f64, f64)>>,
+    pending_full_width: Cell<bool>,
 }
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Run {
-    pub start: usize,
-    pub end: usize,
-    pub flags: u8,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Line {
-    /// Zeichenoffset des Zeilenanfangs im Gesamtdokument.
-    pub start: usize,
-    pub text: String,
-    pub block: Block,
-    pub runs: Vec<Run>,
-    /// Listen- bzw. Zitat-Ebene (für Einzüge).
-    pub level: u8,
-    /// 1 = erste Zeile eines Codeblocks, 2 = letzte (für Blockabstände).
-    pub edge: u8,
-    /// Absatz innerhalb eines Listeneintrags ohne eigenes Aufzählungszeichen.
-    pub continuation: bool,
-}
-
-struct Cell {
-    text: String,
-    runs: Vec<Run>,
-}
-
-// ---------------------------------------------------------------- Rendering
-
-struct ListCtx {
-    ordered: bool,
-    next: u64,
-}
-
-struct Renderer {
-    lines: Vec<Line>,
-    cur: String,
-    cur_len: usize,
-    runs: Vec<Run>,
-    block: Block,
-    marker: Option<String>,
-    total: usize,
-    quote: usize,
-    lists: Vec<ListCtx>,
-    bold: u32,
-    italic: u32,
-    strike: u32,
-    link: u32,
-    head_row: bool,
-    list_level: usize,
-    cur_level: u8,
-    in_table: bool,
-    table_rows: Vec<(bool, Vec<Cell>)>,
-    row: Vec<Cell>,
-    table_alignments: Vec<Alignment>,
-    in_metadata: bool,
-    code_lines: usize,
-    rule_chars: usize,
-    cell_text: String,
-    cell_runs: Vec<Run>,
-    cell_len: usize,
-}
-
-impl Renderer {
-    fn new() -> Self {
-        Renderer {
-            lines: Vec::new(),
-            cur: String::new(),
-            cur_len: 0,
-            runs: Vec::new(),
-            block: Block::Para,
-            marker: None,
-            total: 0,
-            quote: 0,
-            lists: Vec::new(),
-            bold: 0,
-            italic: 0,
-            strike: 0,
-            link: 0,
-            head_row: false,
-            list_level: 0,
-            cur_level: 0,
-            in_table: false,
-            table_rows: Vec::new(),
-            row: Vec::new(),
-            table_alignments: Vec::new(),
-            in_metadata: false,
-            code_lines: 0,
-            rule_chars: 76,
-            cell_text: String::new(),
-            cell_runs: Vec::new(),
-            cell_len: 0,
-        }
-    }
-
-    fn flags(&self) -> u8 {
-        let mut flags = 0;
-        if self.bold > 0 || self.head_row {
-            flags |= BOLD;
-        }
-        if self.italic > 0 {
-            flags |= ITALIC;
-        }
-        if self.strike > 0 {
-            flags |= STRIKE;
-        }
-        if self.link > 0 {
-            flags |= LINK;
-        }
-        flags
-    }
-
-    fn text(&mut self, text: &str, extra: u8) {
-        let flags = self.flags() | extra;
-        if self.in_table {
-            for ch in text.chars() {
-                if ch == '\n' {
-                    continue;
-                }
-                self.cell_text.push(ch);
-                let start = self.cell_len;
-                self.cell_len += 1;
-                if flags != 0 {
-                    match self.cell_runs.last_mut() {
-                        Some(last) if last.flags == flags && last.end == start => {
-                            last.end = start + 1;
-                        }
-                        _ => self.cell_runs.push(Run {
-                            start,
-                            end: start + 1,
-                            flags,
-                        }),
-                    }
-                }
-            }
-            return;
-        }
-        for ch in text.chars() {
-            if ch == '\n' {
-                self.end_line();
-                continue;
-            }
-            self.cur.push(ch);
-            let start = self.cur_len;
-            self.cur_len += 1;
-            if flags != 0 {
-                match self.runs.last_mut() {
-                    Some(last) if last.flags == flags && last.end == start => last.end = start + 1,
-                    _ => self.runs.push(Run {
-                        start,
-                        end: start + 1,
-                        flags,
-                    }),
-                }
-            }
-        }
-    }
-
-    fn end_line(&mut self) {
-        let empty = self.cur.is_empty() && self.marker.is_none() && self.quote == 0;
-        if empty && self.block != Block::Code {
-            return;
-        }
-
-        let mut text = String::new();
-        if self.quote > 0 {
-            // Feiner Balken als Ersatz für den Rahmen, den CSS setzen könnte.
-            text.push_str("▎ ");
-        }
-        let had_marker = self.marker.is_some();
-        if let Some(marker) = self.marker.take() {
-            text.push_str(&marker);
-        }
-
-        let pad = text.chars().count();
-        let mut runs = std::mem::take(&mut self.runs);
-        if pad > 0 {
-            for run in runs.iter_mut() {
-                run.start += pad;
-                run.end += pad;
-            }
-        }
-        text.push_str(&self.cur);
-
-        let continuation = self.block == Block::Item && !had_marker;
-        self.push_line(text, self.block, runs, self.cur_level, continuation);
-    }
-
-    fn push_line(
-        &mut self,
-        text: String,
-        block: Block,
-        runs: Vec<Run>,
-        level: u8,
-        continuation: bool,
-    ) {
-        let start = self.total;
-        self.total = start + text.chars().count() + 1;
-        let edge = if block == Block::Code {
-            self.code_lines += 1;
-            if self.code_lines == 1 { 1 } else { 0 }
-        } else {
-            0
-        };
-        self.lines.push(Line {
-            start,
-            text,
-            block,
-            runs,
-            level,
-            edge,
-            continuation,
-        });
-        self.cur.clear();
-        self.cur_len = 0;
-    }
-
-    /// Tabellenzeilen mit ausgerichteten Spalten ausgeben (Monospace ⇒ Zeichenbreite).
-    fn emit_table(&mut self, rows: Vec<(bool, Vec<Cell>)>) {
-        if rows.is_empty() {
-            return;
-        }
-        let columns = rows.iter().map(|(_, cells)| cells.len()).max().unwrap_or(0);
-        let mut widths = vec![0usize; columns];
-        for (_, cells) in &rows {
-            for (index, cell) in cells.iter().enumerate() {
-                widths[index] = widths[index].max(cell.text.chars().count());
-            }
-        }
-
-        let ruler = |left: &str, middle: &str, right: &str| -> String {
-            let mut line = String::from(left);
-            for (index, width) in widths.iter().enumerate() {
-                if index > 0 {
-                    line.push_str(middle);
-                }
-                for _ in 0..width + 2 {
-                    line.push('─');
-                }
-            }
-            line.push_str(right);
-            line
-        };
-
-        let border = Block::TableRow;
-        self.push_line(ruler("┌", "┬", "┐"), border, Vec::new(), 0, false);
-
-        let total = rows.len();
-        for (index, (header, cells)) in rows.into_iter().enumerate() {
-            let mut text = String::from("│");
-            let mut runs = Vec::new();
-            for column in 0..columns {
-                text.push(' ');
-                let cell = cells.get(column);
-                let content = cell.map(|cell| cell.text.as_str()).unwrap_or("");
-                let length = content.chars().count();
-                let slack = widths[column].saturating_sub(length);
-                let (left, right) = match self
-                    .table_alignments
-                    .get(column)
-                    .copied()
-                    .unwrap_or(Alignment::None)
-                {
-                    Alignment::Right => (slack, 0),
-                    Alignment::Center => (slack / 2, slack - slack / 2),
-                    _ => (0, slack),
-                };
-                for _ in 0..left {
-                    text.push(' ');
-                }
-                let offset = text.chars().count();
-                if let Some(cell) = cell {
-                    for run in &cell.runs {
-                        runs.push(Run {
-                            start: run.start + offset,
-                            end: run.end + offset,
-                            flags: run.flags,
-                        });
-                    }
-                }
-                text.push_str(content);
-                for _ in 0..right {
-                    text.push(' ');
-                }
-                text.push_str(" │");
-            }
-
-            let block = if header {
-                Block::TableHead
-            } else {
-                Block::TableRow
-            };
-            self.push_line(text, block, runs, 0, false);
-
-            if header && index + 1 < total {
-                self.push_line(ruler("├", "┼", "┤"), border, Vec::new(), 0, false);
-            }
-        }
-
-        self.push_line(ruler("└", "┴", "┘"), border, Vec::new(), 0, false);
-    }
-
-    fn start(&mut self, tag: Tag<'_>) {
-        match tag {
-            Tag::Paragraph => {
-                if self.quote > 0 {
-                    self.block = Block::Quote;
-                    self.cur_level = (self.quote - 1).min(2) as u8;
-                } else if !self.lists.is_empty() {
-                    // Absatz im Listeneintrag: Einzug der Liste beibehalten.
-                    self.block = Block::Item;
-                    self.cur_level = self.list_level.saturating_sub(1).min(3) as u8;
-                } else {
-                    self.block = Block::Para;
-                    self.cur_level = 0;
-                }
-            }
-            Tag::Heading { level, .. } => {
-                self.block = match level {
-                    HeadingLevel::H1 => Block::H1,
-                    HeadingLevel::H2 => Block::H2,
-                    HeadingLevel::H3 => Block::H3,
-                    HeadingLevel::H4 => Block::H4,
-                    HeadingLevel::H5 => Block::H5,
-                    HeadingLevel::H6 => Block::H6,
-                };
-            }
-            Tag::BlockQuote(kind) => {
-                self.quote += 1;
-                if let Some(kind) = kind {
-                    // GFM-Alerts ([!NOTE] …) kennen keine Farbflächen bei uns:
-                    // deshalb eine Beschriftung vor dem ersten Absatz.
-                    let label = match kind {
-                        BlockQuoteKind::Note => "ℹ Hinweis: ",
-                        BlockQuoteKind::Tip => "💡 Tipp: ",
-                        BlockQuoteKind::Important => "❗ Wichtig: ",
-                        BlockQuoteKind::Warning => "⚠ Warnung: ",
-                        BlockQuoteKind::Caution => "🛑 Achtung: ",
-                    };
-                    self.text(label, BOLD);
-                }
-            }
-            Tag::CodeBlock(_) => {
-                self.end_line();
-                self.block = Block::Code;
-                self.cur_level = 0;
-                self.code_lines = 0;
-            }
-            Tag::List(start) => {
-                self.lists.push(ListCtx {
-                    ordered: start.is_some(),
-                    next: start.unwrap_or(1),
-                });
-                self.list_level = self.lists.len();
-            }
-            Tag::Item => {
-                self.end_line();
-                self.block = Block::Item;
-                self.cur_level = (self.list_level.saturating_sub(1)).min(3) as u8;
-                if let Some(list) = self.lists.last_mut() {
-                    self.marker = Some(if list.ordered {
-                        let marker = format!("{}. ", list.next);
-                        list.next += 1;
-                        marker
-                    } else {
-                        match self.list_level {
-                            0 | 1 => "•  ".to_string(),
-                            2 => "◦  ".to_string(),
-                            _ => "▪  ".to_string(),
-                        }
-                    });
-                } else {
-                    self.marker = Some("•  ".to_string());
-                }
-            }
-            Tag::Emphasis => self.italic += 1,
-            Tag::Strong => self.bold += 1,
-            Tag::Strikethrough => self.strike += 1,
-            Tag::Link { .. } => self.link += 1,
-            // Bilder können wir nicht zeichnen: Alt-Text bleibt stehen (wie bei
-            // GitHub, wenn das Bild fehlt) und wird als Bild-Hinweis markiert.
-            Tag::Image { .. } => self.text("🖼 ", 0),
-            Tag::Table(alignments) => {
-                self.end_line();
-                self.in_table = true;
-                self.table_rows.clear();
-                self.table_alignments = alignments;
-            }
-            Tag::MetadataBlock(_) => self.in_metadata = true,
-            Tag::FootnoteDefinition(name) => {
-                self.end_line();
-                self.block = Block::Para;
-                self.text(&format!("[{name}] "), 0);
-            }
-            Tag::TableHead => {
-                self.head_row = true;
-                self.row.clear();
-            }
-            Tag::TableRow => self.row.clear(),
-            Tag::TableCell => {
-                self.cell_text.clear();
-                self.cell_runs.clear();
-                self.cell_len = 0;
-            }
-            _ => {}
-        }
-    }
-
-    fn end(&mut self, tag: TagEnd) {
-        match tag {
-            TagEnd::Heading(level) => {
-                self.end_line();
-                if matches!(level, HeadingLevel::H1 | HeadingLevel::H2) {
-                    // GitHub-CSS: border-bottom unter h1/h2.
-                    let rule = "─".repeat(self.rule_chars);
-                    self.push_line(rule, Block::HeadingRule, Vec::new(), 0, false);
-                }
-            }
-            TagEnd::Paragraph | TagEnd::Item => {
-                self.end_line();
-            }
-            TagEnd::BlockQuote(_) => self.quote = self.quote.saturating_sub(1),
-            TagEnd::List(_) => {
-                self.lists.pop();
-                self.list_level = self.lists.len();
-            }
-            TagEnd::MetadataBlock(_) => self.in_metadata = false,
-            TagEnd::Emphasis => self.italic = self.italic.saturating_sub(1),
-            TagEnd::Strong => self.bold = self.bold.saturating_sub(1),
-            TagEnd::Strikethrough => self.strike = self.strike.saturating_sub(1),
-            TagEnd::Link => self.link = self.link.saturating_sub(1),
-            TagEnd::TableCell => {
-                self.row.push(Cell {
-                    text: self.cell_text.clone(),
-                    runs: self.cell_runs.clone(),
-                });
-            }
-            TagEnd::TableHead => {
-                self.table_rows.push((true, std::mem::take(&mut self.row)));
-                self.head_row = false;
-            }
-            TagEnd::TableRow => {
-                self.table_rows.push((false, std::mem::take(&mut self.row)));
-            }
-            TagEnd::CodeBlock => {
-                self.end_line();
-                if let Some(last) = self.lines.last_mut() {
-                    last.edge |= 2;
-                }
-                self.code_lines = 0;
-            }
-            TagEnd::Table => {
-                self.in_table = false;
-                let rows = std::mem::take(&mut self.table_rows);
-                self.emit_table(rows);
-            }
-            _ => {}
-        }
-    }
-
-    fn soft_break(&mut self) {
-        if !self.cur.ends_with(' ') && !self.cur.is_empty() {
-            self.text(" ", 0);
-        }
-    }
-
-    fn finish(mut self) -> Vec<Line> {
-        self.end_line();
-        // Keine leeren Phantomzeilen am Ende: sie würden bei jedem Patch
-        // unnötige Deltas erzeugen.
-        while self
-            .lines
-            .last()
-            .map(|line| line.text.is_empty())
-            .unwrap_or(false)
-        {
-            self.lines.pop();
-        }
-        self.lines
-    }
-}
-
-/// `rule_chars` = Anzahl `─`, die die Satzbreite füllen (wird vom Widget gemessen).
-pub fn render_with_rule(markdown: &str, rule_chars: usize) -> Vec<Line> {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
-    options.insert(Options::ENABLE_FOOTNOTES);
-    // GFM: Autolinks ohne spitze Klammern, weitere GitHub-Erweiterungen.
-    options.insert(Options::ENABLE_GFM);
-    // YAML-Frontmatter wird erkannt und ausgeblendet (statt als Trennlinie zu erscheinen).
-    options.insert(Options::ENABLE_YAML_STYLE_METADATA_BLOCKS);
-    options.insert(Options::ENABLE_MATH);
-    // SMART_PUNCTUATION bewusst nicht: CommonMark und GFM ersetzen keine
-    // Anführungszeichen oder Gedankenstriche. Standardtreue vor Optik.
-
-    let mut renderer = Renderer::new();
-    renderer.rule_chars = rule_chars.max(8);
-    for event in Parser::new_ext(markdown, options) {
-        match event {
-            Event::Start(tag) => renderer.start(tag),
-            Event::End(tag) => renderer.end(tag),
-            Event::InlineMath(text) => renderer.text(&text, CODE),
-            Event::DisplayMath(text) => {
-                renderer.block = Block::Code;
-                renderer.text(&text, 0);
-                renderer.end_line();
-                renderer.block = Block::Para;
-            }
-            Event::Text(text) => {
-                if !renderer.in_metadata {
-                    renderer.text(&text, 0);
-                }
-            }
-            Event::Code(text) => renderer.text(&text, CODE),
-            Event::SoftBreak => renderer.soft_break(),
-            Event::HardBreak => renderer.end_line(),
-            Event::Rule => {
-                renderer.end_line();
-                let rule = "─".repeat(renderer.rule_chars);
-                renderer.push_line(rule, Block::Rule, Vec::new(), 0, false);
-                renderer.block = Block::Para;
-            }
-            Event::TaskListMarker(done) => {
-                // GitHub setzt die Checkbox an die Stelle des Aufzählungszeichens.
-                renderer.marker = Some(if done { "☑  " } else { "☐  " }.to_string());
-            }
-            _ => {}
-        }
-    }
-    renderer.finish()
-}
-
-// -------------------------------------------------------------------- Tags
-
-struct Tags {
-    para: gtk::TextTag,
-    h1: gtk::TextTag,
-    h2: gtk::TextTag,
-    h3: gtk::TextTag,
-    h4: gtk::TextTag,
-    h5: gtk::TextTag,
-    h6: gtk::TextTag,
-    quote: gtk::TextTag,
-    code: gtk::TextTag,
-    item: gtk::TextTag,
-    rule: gtk::TextTag,
-    heading_rule: gtk::TextTag,
-    table_head: gtk::TextTag,
-    table_row: gtk::TextTag,
-    code_first: gtk::TextTag,
-    code_last: gtk::TextTag,
-    li: [gtk::TextTag; 4],
-    li_cont: [gtk::TextTag; 4],
-    quote_level: [gtk::TextTag; 3],
-    bold: gtk::TextTag,
-    italic: gtk::TextTag,
-    strike: gtk::TextTag,
-    inline_code: gtk::TextTag,
-    link: gtk::TextTag,
-}
-
-impl Tags {
-    fn new(buffer: &gtk::TextBuffer, view: &gtk::TextView) -> Self {
-        let fg = theme::foreground(view);
-        let dim = theme::hex(&fg, Some(0x99));
-        let faint = theme::hex(&fg, Some(0x55));
-        let code_bg = theme::hex(&fg, Some(0x14));
-        let link = if theme::dark_for(view) {
-            "#78aeed"
-        } else {
-            "#1c71d8"
-        };
-
-        Tags {
-            // Zeilenabstand 1.5 wie im GitHub-CSS: 7 px Zusatz bei 16 px Grundschrift.
-            para: mk(buffer, "para", |tag| {
-                tag.pixels_below_lines(12).pixels_inside_wrap(7)
-            }),
-            h1: heading(buffer, "h1", 2.00, 24, 4),
-            h2: heading(buffer, "h2", 1.50, 22, 4),
-            h3: heading(buffer, "h3", 1.25, 20, 8),
-            h4: heading(buffer, "h4", 1.10, 18, 6),
-            h5: heading(buffer, "h5", 1.00, 14, 6),
-            h6: mk(buffer, "h6", |tag| {
-                tag.scale(0.85)
-                    .weight(600)
-                    .pixels_above_lines(14)
-                    .pixels_below_lines(6)
-            }),
-            quote: mk(buffer, "quote", |tag| {
-                tag.foreground(dim.as_str())
-                    .pixels_above_lines(14)
-                    .pixels_below_lines(12)
-                    .pixels_inside_wrap(4)
-            }),
-            code: mk(buffer, "code", |tag| {
-                tag.family("monospace")
-                    .paragraph_background(code_bg.as_str())
-                    .scale(0.85)
-                    .left_margin(16)
-                    .right_margin(16)
-                    .pixels_below_lines(5)
-            }),
-            code_first: mk(buffer, "code-first", |tag| tag.pixels_above_lines(12)),
-            code_last: mk(buffer, "code-last", |tag| tag.pixels_below_lines(12)),
-            item: mk(buffer, "item", |tag| tag.pixels_below_lines(6)),
-            rule: mk(buffer, "rule", |tag| {
-                tag.foreground(faint.as_str())
-                    .pixels_above_lines(16)
-                    .pixels_below_lines(16)
-            }),
-            heading_rule: mk(buffer, "heading-rule", |tag| {
-                // Kein scale(): die Anzahl der ─ wird bei 100 % gemessen und muss
-                // die Satzbreite exakt füllen.
-                tag.foreground(faint.as_str())
-                    .pixels_above_lines(6)
-                    .pixels_below_lines(16)
-            }),
-            table_head: mk(buffer, "table-head", |tag| {
-                // Achtung: scale + family im selben Tag -> Pango verwirft die Familie.
-                tag.family("monospace").weight(600).pixels_below_lines(2)
-            }),
-            table_row: mk(buffer, "table-row", |tag| {
-                tag.family("monospace").pixels_below_lines(2)
-            }),
-            li: [
-                mk(buffer, "li-1", |tag| tag.left_margin(28).indent(-16)),
-                mk(buffer, "li-2", |tag| tag.left_margin(56).indent(-16)),
-                mk(buffer, "li-3", |tag| tag.left_margin(84).indent(-16)),
-                mk(buffer, "li-4", |tag| tag.left_margin(112).indent(-16)),
-            ],
-            li_cont: [
-                mk(buffer, "li-cont-1", |tag| tag.left_margin(44)),
-                mk(buffer, "li-cont-2", |tag| tag.left_margin(72)),
-                mk(buffer, "li-cont-3", |tag| tag.left_margin(100)),
-                mk(buffer, "li-cont-4", |tag| tag.left_margin(128)),
-            ],
-            quote_level: [
-                mk(buffer, "quote-1", |tag| tag.left_margin(20)),
-                mk(buffer, "quote-2", |tag| tag.left_margin(40)),
-                mk(buffer, "quote-3", |tag| tag.left_margin(60)),
-            ],
-            bold: mk(buffer, "bold", |tag| tag.weight(600)),
-            italic: mk(buffer, "italic", |tag| tag.style(pango::Style::Italic)),
-            strike: mk(buffer, "strike", |tag| tag.strikethrough(true)),
-            inline_code: mk(buffer, "inline-code", |tag| {
-                tag.family("monospace").background(code_bg.as_str())
-            }),
-            link: mk(buffer, "link", |tag| {
-                tag.foreground(link).underline(pango::Underline::Single)
-            }),
-        }
-    }
-
-    /// Setzt die Lesespalte: Basis-Einzug plus blockabhängige Zusätze.
-    /// TextTag-Maße sind absolut, deshalb müssen alle Tags mitwandern.
-    fn set_column(&self, base: i32) {
-        for tag in [
-            &self.para,
-            &self.h1,
-            &self.h2,
-            &self.h3,
-            &self.h4,
-            &self.h5,
-            &self.h6,
-            &self.rule,
-            &self.heading_rule,
-            &self.table_head,
-            &self.table_row,
-        ] {
-            tag.set_left_margin(base);
-            tag.set_right_margin(base);
-        }
-        // `item` bekommt bewusst keinen Rand: der Einzug kommt aus den li-Tags,
-        // sonst überschreibt eine der beiden Tag-Prioritäten den anderen Wert.
-        self.code.set_left_margin(base + 16);
-        self.code.set_right_margin(base + 16);
-        self.code_first.set_left_margin(base + 16);
-        self.code_first.set_right_margin(base + 16);
-        self.code_last.set_left_margin(base + 16);
-        self.code_last.set_right_margin(base + 16);
-        for (index, tag) in self.li.iter().enumerate() {
-            tag.set_left_margin(base + 28 * (index as i32 + 1));
-        }
-        for (index, tag) in self.li_cont.iter().enumerate() {
-            tag.set_left_margin(base + 28 * (index as i32 + 1) + 16);
-        }
-        for (index, tag) in self.quote_level.iter().enumerate() {
-            tag.set_left_margin(base + 20 * (index as i32 + 1));
-        }
-    }
-
-    fn block(&self, block: Block) -> &gtk::TextTag {
-        match block {
-            Block::Para => &self.para,
-            Block::H1 => &self.h1,
-            Block::H2 => &self.h2,
-            Block::H3 => &self.h3,
-            Block::H4 => &self.h4,
-            Block::H5 => &self.h5,
-            Block::H6 => &self.h6,
-            Block::Quote => &self.quote,
-            Block::Code => &self.code,
-            Block::Item => &self.item,
-            Block::Rule => &self.rule,
-            Block::HeadingRule => &self.heading_rule,
-            Block::TableHead => &self.table_head,
-            Block::TableRow => &self.table_row,
-        }
-    }
-}
-
-fn heading(
-    buffer: &gtk::TextBuffer,
-    name: &str,
-    scale: f64,
-    above: i32,
-    below: i32,
-) -> gtk::TextTag {
-    mk(buffer, name, |tag| {
-        tag.scale(scale)
-            .weight(600)
-            .pixels_above_lines(above)
-            .pixels_below_lines(below)
-    })
-}
-
-fn mk(
-    buffer: &gtk::TextBuffer,
-    name: &str,
-    configure: impl FnOnce(gtk::builders::TextTagBuilder) -> gtk::builders::TextTagBuilder,
-) -> gtk::TextTag {
-    let tag = configure(gtk::TextTag::builder().name(name)).build();
-    buffer.tag_table().add(&tag);
-    tag
-}
-
-fn apply_tags(buffer: &gtk::TextBuffer, tags: &Tags, lines: &[Line]) {
-    for line in lines {
-        let line_start = line.start as i32;
-        let line_len = line.text.chars().count() as i32;
-        if line_len > 0 {
-            let start = buffer.iter_at_offset(line_start);
-            let end = buffer.iter_at_offset(line_start + line_len);
-            buffer.apply_tag(tags.block(line.block), &start, &end);
-            if line.block == Block::Code {
-                if line.edge & 1 != 0 {
-                    buffer.apply_tag(&tags.code_first, &start, &end);
-                }
-                if line.edge & 2 != 0 {
-                    buffer.apply_tag(&tags.code_last, &start, &end);
-                }
-            }
-            let level = match line.block {
-                Block::Item if line.continuation => {
-                    Some(&tags.li_cont[(line.level as usize).min(3)])
-                }
-                Block::Item => Some(&tags.li[(line.level as usize).min(3)]),
-                Block::Quote => Some(&tags.quote_level[(line.level as usize).min(2)]),
-                _ => None,
-            };
-            if let Some(level) = level {
-                buffer.apply_tag(level, &start, &end);
-            }
-        }
-        for run in &line.runs {
-            let start_off = line_start + run.start as i32;
-            let end_off = line_start + run.end as i32;
-            if end_off <= start_off {
-                continue;
-            }
-            let start = buffer.iter_at_offset(start_off);
-            let end = buffer.iter_at_offset(end_off);
-            if run.flags & BOLD != 0 {
-                buffer.apply_tag(&tags.bold, &start, &end);
-            }
-            if run.flags & ITALIC != 0 {
-                buffer.apply_tag(&tags.italic, &start, &end);
-            }
-            if run.flags & STRIKE != 0 {
-                buffer.apply_tag(&tags.strike, &start, &end);
-            }
-            if run.flags & CODE != 0 {
-                buffer.apply_tag(&tags.inline_code, &start, &end);
-            }
-            if run.flags & LINK != 0 {
-                buffer.apply_tag(&tags.link, &start, &end);
-            }
-        }
-    }
-}
-
-// ----------------------------------------------------------------- Preview
 
 pub struct Preview {
-    view: gtk::TextView,
-    buffer: gtk::TextBuffer,
-    tags: Tags,
-    palette: gtk::CssProvider,
-    column: std::cell::Cell<i32>,
-    lines: RefCell<Vec<Line>>,
+    container: gtk::Box,
+    inner: RefCell<Option<Rc<WebInner>>>,
+    markdown: RefCell<String>,
+    headings: RefCell<Vec<Heading>>,
+    dark: Cell<bool>,
+    palette: RefCell<(String, String)>,
+    base_uri: RefCell<Option<String>>,
+    zoom: Cell<i32>,
+    full_width: Cell<bool>,
+    gpu: Cell<bool>,
+    on_open_file: FileCallback,
+    on_search_count: SearchCountCallback,
 }
 
 impl Preview {
-    pub fn new() -> Self {
-        let buffer = gtk::TextBuffer::new(None::<&gtk::TextTagTable>);
-        buffer.set_enable_undo(false);
+    pub fn new(dark: bool, full_width: bool, gpu: bool) -> Self {
+        let container = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        container.set_hexpand(true);
+        container.set_vexpand(true);
 
-        let view = gtk::TextView::builder()
-            .buffer(&buffer)
-            .editable(false)
-            .cursor_visible(false)
-            .wrap_mode(gtk::WrapMode::Word)
-            .left_margin(0)
-            .right_margin(0)
-            .top_margin(20)
-            .bottom_margin(24)
-            .build();
-        view.add_css_class("preview-palette");
-
-        let palette = gtk::CssProvider::new();
-        if let Some(display) = gtk::gdk::Display::default() {
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &palette,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
-        }
-
-        let tags = Tags::new(&buffer, &view);
+        let (bg, fg) = default_palette(dark);
         Preview {
-            view,
-            buffer,
-            tags,
-            palette,
-            column: std::cell::Cell::new(-1),
-            lines: RefCell::new(Vec::new()),
+            container,
+            inner: RefCell::new(None),
+            markdown: RefCell::new(String::new()),
+            headings: RefCell::new(Vec::new()),
+            dark: Cell::new(dark),
+            palette: RefCell::new((bg.to_string(), fg.to_string())),
+            base_uri: RefCell::new(None),
+            zoom: Cell::new(100),
+            full_width: Cell::new(full_width),
+            gpu: Cell::new(gpu),
+            on_open_file: Rc::new(RefCell::new(None)),
+            on_search_count: Rc::new(RefCell::new(None)),
         }
     }
 
-    pub fn widget(&self) -> &gtk::TextView {
-        &self.view
+    pub fn widget(&self) -> gtk::Widget {
+        self.container.clone().upcast()
     }
 
-    /// Textspalte auf Lesebreite begrenzen und zentrieren (wie Apostrophes
-    /// `max-width: 980px; margin: auto`). Wird nach jedem Layout-Wechsel gerufen.
-    pub fn fit_width(&self) {
-        let available = self.view.width();
-        if available <= 0 {
+    pub fn connect_open_file(&self, callback: impl Fn(PathBuf) + 'static) {
+        *self.on_open_file.borrow_mut() = Some(Box::new(callback));
+    }
+
+    pub fn connect_search_count(&self, callback: impl Fn(Option<u32>) + 'static) {
+        *self.on_search_count.borrow_mut() = Some(Box::new(callback));
+    }
+
+    pub fn headings(&self) -> Vec<Heading> {
+        self.headings.borrow().clone()
+    }
+
+    /// Rendert Markdown in Blöcke + Gliederung und patcht das WebView-DOM.
+    pub fn set_markdown(&self, markdown: &str) {
+        *self.markdown.borrow_mut() = markdown.to_string();
+        let rendered = render(markdown, self.dark.get());
+        *self.headings.borrow_mut() = rendered.headings;
+
+        let inner = self.ensure();
+        inner.apply_blocks(rendered.blocks);
+    }
+
+    /// Nur die Überschriften aktualisieren (wenn die Vorschau ausgeblendet ist,
+    /// ohne die WebView oder das HTML/Code-Highlighting aufzubauen).
+    pub fn update_headings_only(&self, markdown: &str) {
+        *self.markdown.borrow_mut() = markdown.to_string();
+        *self.headings.borrow_mut() = extract_headings(markdown);
+    }
+
+    pub fn set_notice(&self, text: &str) {
+        self.set_markdown(&format!("> [!NOTE]\n> {text}"));
+    }
+
+    pub fn set_theme(&self, dark: bool, background: Option<&str>, foreground: Option<&str>) {
+        let dark_changed = self.dark.replace(dark) != dark;
+        let (def_bg, def_fg) = default_palette(dark);
+        let bg = background.unwrap_or(def_bg).to_string();
+        let fg = foreground.unwrap_or(def_fg).to_string();
+        *self.palette.borrow_mut() = (bg.clone(), fg.clone());
+
+        if let Some(inner) = self.inner.borrow().clone() {
+            inner.set_theme(dark, &bg, &fg);
+            // Syntect-Farben hängen vom Hell/Dunkel-Modus ab -> Blöcke neu highlighten.
+            if dark_changed && !self.markdown.borrow().is_empty() {
+                let rendered = render(&self.markdown.borrow(), dark);
+                inner.apply_blocks(rendered.blocks);
+            }
+        }
+    }
+
+    pub fn set_base_uri(&self, base_uri: Option<String>) {
+        *self.base_uri.borrow_mut() = base_uri.clone();
+        if let Some(inner) = self.inner.borrow().as_ref() {
+            inner.set_base_uri(base_uri);
+        }
+    }
+
+    pub fn set_zoom(&self, percent: i32) {
+        self.zoom.set(percent);
+        if let Some(inner) = self.inner.borrow().as_ref() {
+            inner.view.set_zoom_level(percent as f64 / 100.0);
+        }
+    }
+
+    pub fn set_full_width(&self, full_width: bool) {
+        self.full_width.set(full_width);
+        if let Some(inner) = self.inner.borrow().as_ref() {
+            inner.set_full_width(full_width);
+        }
+    }
+
+    pub fn is_full_width(&self) -> bool {
+        self.full_width.get()
+    }
+
+    pub fn set_gpu(&self, enabled: bool) {
+        self.gpu.set(enabled);
+        if let Some(inner) = self.inner.borrow().as_ref() {
+            inner.set_gpu(enabled);
+        }
+    }
+
+    /// Zeilengenauer Scroll-Gleichlauf anhand der `data-line`-Attribute.
+    pub fn scroll_to_line(&self, line: f64, fraction_fallback: f64) {
+        let Some(inner) = self.inner.borrow().clone() else {
+            return;
+        };
+        let clamped = (line.max(1.0), fraction_fallback.clamp(0.0, 1.0));
+        if inner.ready.get() {
+            inner.eval(&format!(
+                "window.__scrollToLine({:.3}, {:.5});",
+                clamped.0, clamped.1
+            ));
+        } else {
+            inner.pending_scroll.set(Some(clamped));
+        }
+    }
+
+    /// Zuletzt im Lesemodus oben sichtbare Quellzeile (für nahtlosen Wechsel in den Editor).
+    pub fn current_line(&self) -> Option<usize> {
+        let inner = self.inner.borrow();
+        let view = &inner.as_ref()?.view;
+        view.title()?.as_str().parse::<usize>().ok()
+    }
+
+    /// Springt weich zu einer Überschrift in der Vorschau und hebt sie kurz hervor.
+    pub fn scroll_to_heading(&self, id: &str) {
+        let inner = self.ensure();
+        if inner.ready.get() {
+            let payload = serde_json::to_string(id).unwrap_or_default();
+            inner.eval(&format!("window.__scrollToId({payload});"));
+        } else {
+            *inner.pending_anchor.borrow_mut() = Some(id.to_string());
+        }
+    }
+
+    // -------------------------------------------------------- Suche im Lesen
+
+    pub fn search(&self, query: &str, case_sensitive: bool) {
+        let inner = self.ensure();
+        let Some(finder) = inner.view.find_controller() else {
+            return;
+        };
+        if query.is_empty() {
+            finder.search_finish();
+            if let Some(cb) = self.on_search_count.borrow().as_ref() {
+                cb(None);
+            }
             return;
         }
-        let base = ((available - CONTENT_WIDTH) / 2).max(16);
-        if base != self.column.get() {
-            self.column.set(base);
-            self.tags.set_column(base);
+        let mut opts = webkit6::FindOptions::WRAP_AROUND;
+        if !case_sensitive {
+            opts |= webkit6::FindOptions::CASE_INSENSITIVE;
         }
+        finder.count_matches(query, opts.bits(), 10_000);
+        finder.search(query, opts.bits(), 10_000);
     }
 
-    /// Rendert mit einer Trennlinienbreite, die zur tatsächlichen Schrift passt.
-    pub fn render_text(&self, markdown: &str) {
-        let layout = self.view.create_pango_layout(Some("─"));
-        let (char_width, _) = layout.pixel_size();
-        let chars = if char_width > 0 {
-            (CONTENT_WIDTH / char_width).max(10) as usize
-        } else {
-            76
-        };
-        self.patch(render_with_rule(markdown, chars));
-    }
-
-    /// Palette der Vorschau an das Syntax-Schema des Editors angleichen
-    /// (Hinter-/Vordergrund) und die abgeleiteten Tag-Farben neu setzen.
-    /// Damit gibt es keinen sichtbaren Bruch zwischen den beiden Spalten.
-    pub fn set_palette(&self, background: Option<&str>, foreground: Option<&str>, dark: bool) {
-        let mut css = String::new();
-        if let Some(background) = background {
-            css.push_str(&format!(
-                "textview.preview-palette, textview.preview-palette text {{ background-color: {background}; }}\n"
-            ));
-        }
-        if let Some(foreground) = foreground {
-            css.push_str(&format!(
-                "textview.preview-palette text {{ color: {foreground}; }}\n"
-            ));
-        }
-        self.palette.load_from_string(&css);
-
-        let base = foreground
-            .and_then(|color| gtk::gdk::RGBA::parse(color).ok())
-            .unwrap_or_else(|| theme::foreground(&self.view));
-        let dim = theme::hex(&base, Some(0x99));
-        let faint = theme::hex(&base, Some(0x40));
-        let code_background = theme::hex(&base, Some(0x18));
-        let link = if dark { "#78aeed" } else { "#1c71d8" };
-
-        self.tags.quote.set_foreground(Some(dim.as_str()));
-        self.tags.rule.set_foreground(Some(faint.as_str()));
-        self.tags.heading_rule.set_foreground(Some(faint.as_str()));
-        self.tags
-            .code
-            .set_paragraph_background(Some(code_background.as_str()));
-        self.tags
-            .inline_code
-            .set_background(Some(code_background.as_str()));
-        self.tags.link.set_foreground(Some(link));
-    }
-
-    /// Minimaler Puffer-Patch: Präfix und Suffix bleiben, nur das Delta wird ersetzt.
-    fn patch(&self, new: Vec<Line>) {
-        let old = std::mem::take(&mut *self.lines.borrow_mut());
-        let (old_len, new_len) = (old.len(), new.len());
-
-        let mut prefix = 0;
-        while prefix < old_len && prefix < new_len && old[prefix] == new[prefix] {
-            prefix += 1;
-        }
-        let mut suffix = 0;
-        while suffix < old_len - prefix
-            && suffix < new_len - prefix
-            && old[old_len - 1 - suffix] == new[new_len - 1 - suffix]
+    pub fn search_next(&self) {
+        if let Some(inner) = self.inner.borrow().as_ref()
+            && let Some(finder) = inner.view.find_controller()
         {
-            suffix += 1;
+            finder.search_next();
+        }
+    }
+
+    pub fn search_prev(&self) {
+        if let Some(inner) = self.inner.borrow().as_ref()
+            && let Some(finder) = inner.view.find_controller()
+        {
+            finder.search_previous();
+        }
+    }
+
+    pub fn search_finish(&self) {
+        if let Some(inner) = self.inner.borrow().as_ref()
+            && let Some(finder) = inner.view.find_controller()
+        {
+            finder.search_finish();
+        }
+    }
+
+    // -------------------------------------------------------- Drucken / PDF
+
+    pub fn print(&self, parent: &impl IsA<gtk::Window>) {
+        let inner = self.ensure();
+        if !self.markdown.borrow().is_empty() && inner.pending_blocks.borrow().is_none() {
+            // Sicherstellen, dass aktuelles Dokument gerendert vorliegt.
+            let rendered = render(&self.markdown.borrow(), self.dark.get());
+            inner.apply_blocks(rendered.blocks);
+        }
+        let op = webkit6::PrintOperation::new(&inner.view);
+        let _ = op.run_dialog(Some(parent));
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.inner.borrow().is_some()
+    }
+
+    // -------------------------------------------------------- Interner Aufbau
+
+    fn ensure(&self) -> Rc<WebInner> {
+        if let Some(existing) = self.inner.borrow().clone() {
+            return existing;
         }
 
-        let end_of = |lines: &[Line]| -> usize {
-            lines
-                .last()
-                .map(|line| line.start + line.text.chars().count())
-                .unwrap_or(0)
-        };
-        let start = if prefix < new_len {
-            new[prefix].start
-        } else {
-            end_of(&old)
-        };
-        let old_end = if suffix == 0 {
-            end_of(&old)
-        } else {
-            old[old_len - suffix].start
-        };
-
-        let middle = &new[prefix..new_len - suffix];
-        let mut insert_text = middle
-            .iter()
-            .map(|line| line.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        if suffix > 0 && !middle.is_empty() {
-            insert_text.push('\n');
-        }
-
-        if start != old_end || !insert_text.is_empty() {
-            let buffer = &self.buffer;
-            buffer.begin_irreversible_action();
-            let mut from = buffer.iter_at_offset(start as i32);
-            let mut to = buffer.iter_at_offset(old_end as i32);
-            buffer.delete(&mut from, &mut to);
-            if !insert_text.is_empty() {
-                let mut at = buffer.iter_at_offset(start as i32);
-                buffer.insert(&mut at, &insert_text);
-                apply_tags(buffer, &self.tags, middle);
-            }
-            buffer.end_irreversible_action();
-        }
-
-        *self.lines.borrow_mut() = new;
+        let (bg, fg) = self.palette.borrow().clone();
+        let inner = WebInner::create(
+            self.dark.get(),
+            &bg,
+            &fg,
+            self.base_uri.borrow().clone(),
+            self.full_width.get(),
+            self.gpu.get(),
+            self.zoom.get(),
+            self.on_open_file.clone(),
+            self.on_search_count.clone(),
+        );
+        self.container.append(&inner.view);
+        *self.inner.borrow_mut() = Some(inner.clone());
+        inner
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+impl WebInner {
+    #[allow(clippy::too_many_arguments)]
+    fn create(
+        dark: bool,
+        background: &str,
+        foreground: &str,
+        base_uri: Option<String>,
+        full_width: bool,
+        gpu: bool,
+        zoom_percent: i32,
+        on_open_file: FileCallback,
+        on_search_count: SearchCountCallback,
+    ) -> Rc<Self> {
+        let view = webkit6::WebView::new();
+        let settings = webkit6::Settings::new();
+        settings.set_hardware_acceleration_policy(if gpu {
+            webkit6::HardwareAccelerationPolicy::Always
+        } else {
+            webkit6::HardwareAccelerationPolicy::Never
+        });
+        settings.set_enable_media(false);
+        settings.set_enable_webaudio(false);
+        settings.set_enable_webgl(false);
+        settings.set_enable_back_forward_navigation_gestures(false);
+        view.set_settings(&settings);
 
-    #[test]
-    fn headings_and_paragraphs() {
-        let lines = render_with_rule("# Titel\n\nEin **fetter** Text.", 76);
-        assert_eq!(lines[0].block, Block::H1);
-        assert_eq!(lines[0].text, "Titel");
-        // GitHub-CSS: unter h1 folgt eine Trennlinie
-        assert_eq!(lines[1].block, Block::HeadingRule);
-        assert_eq!(lines[2].block, Block::Para);
-        assert_eq!(lines[2].text, "Ein fetter Text.");
-        assert!(lines[2].runs.iter().any(|run| run.flags & BOLD != 0));
-    }
+        if let Some(context) = view.context() {
+            context.set_cache_model(webkit6::CacheModel::DocumentViewer);
+        }
+        view.set_hexpand(true);
+        view.set_vexpand(true);
+        view.set_zoom_level(zoom_percent as f64 / 100.0);
+        if let Ok(color) = gtk::gdk::RGBA::parse(background) {
+            view.set_background_color(&color);
+        }
 
-    #[test]
-    fn code_block_keeps_offsets() {
-        let lines = render_with_rule("```\na\nb\n```\n", 76);
-        assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].start, 0);
-        assert_eq!(lines[1].start, 2);
-        assert!(lines.iter().all(|line| line.block == Block::Code));
-    }
+        // Trefferzähler für die integrierte Vorschau-Suche.
+        if let Some(finder) = view.find_controller() {
+            let count_cb = on_search_count.clone();
+            finder.connect_counted_matches(move |_, count| {
+                if let Some(cb) = count_cb.borrow().as_ref() {
+                    cb(Some(count));
+                }
+            });
+            finder.connect_failed_to_find_text(move |_| {
+                if let Some(cb) = on_search_count.borrow().as_ref() {
+                    cb(Some(0));
+                }
+            });
+        }
 
-    #[test]
-    fn lists_get_markers() {
-        let lines = render_with_rule("- eins\n- zwei\n", 76);
-        assert_eq!(lines[0].text, "•  eins");
-        assert_eq!(lines[1].text, "•  zwei");
-    }
+        let inner = Rc::new(WebInner {
+            view,
+            settings,
+            ready: Cell::new(false),
+            pending_blocks: RefCell::new(None),
+            pending_style: RefCell::new(None),
+            pending_base: RefCell::new(base_uri.clone()),
+            pending_anchor: RefCell::new(None),
+            pending_scroll: Cell::new(None),
+            pending_full_width: Cell::new(full_width),
+        });
 
-    #[test]
-    #[ignore = "Benchmark: cargo test --release -- --ignored --nocapture"]
-    fn bench_render() {
-        let files = [
-            ("/tmp/mdtest/demo.md", 200),
-            ("/tmp/mdtest/mid.md", 10),
-            ("/tmp/mdtest/big.md", 5),
-        ];
-        for (path, runs) in files {
-            let Ok(text) = std::fs::read_to_string(path) else {
-                continue;
+        let weak = Rc::downgrade(&inner);
+        inner.view.connect_load_changed(move |_, event| {
+            if event == webkit6::LoadEvent::Finished
+                && let Some(inner) = weak.upgrade()
+            {
+                inner.ready.set(true);
+                if let Some(css) = inner.pending_style.borrow_mut().take() {
+                    let payload = serde_json::to_string(&css).unwrap_or_default();
+                    inner.eval(&format!("window.__setStyle({payload});"));
+                }
+                if let Some(base) = inner.pending_base.borrow_mut().take() {
+                    let payload = serde_json::to_string(&base).unwrap_or_default();
+                    inner.eval(&format!("document.querySelector('base').href = {payload};"));
+                }
+                inner.apply_full_width_js(inner.pending_full_width.get());
+                if let Some(blocks) = inner.pending_blocks.borrow_mut().take() {
+                    inner.send_patch(&blocks);
+                }
+                if let Some((line, frac)) = inner.pending_scroll.take() {
+                    inner.eval(&format!("window.__scrollToLine({line:.3}, {frac:.5});"));
+                }
+                if let Some(anchor) = inner.pending_anchor.borrow_mut().take() {
+                    let payload = serde_json::to_string(&anchor).unwrap_or_default();
+                    inner.eval(&format!("window.__scrollToId({payload});"));
+                }
+            }
+        });
+
+        // Navigation abfangen:
+        // - http/https/mailto -> Systembrowser
+        // - lokale .md/.txt   -> direkt in Markdown Easy öffnen
+        // - andere Dateien    -> Standard-App des Systems
+        // Damit navigiert WebKit niemals aus unserer Shell-Seite heraus.
+        inner.view.connect_decide_policy(move |_, decision, kind| {
+            if kind != webkit6::PolicyDecisionType::NavigationAction {
+                return false;
+            }
+            let Some(nav) = decision.downcast_ref::<webkit6::NavigationPolicyDecision>() else {
+                return false;
             };
-            // Aufwärmen
-            std::hint::black_box(render_with_rule(&text, 76).len());
-            let start = std::time::Instant::now();
-            for _ in 0..runs {
-                std::hint::black_box(render_with_rule(&text, 76));
+            let Some(action) = nav.navigation_action() else {
+                return false;
+            };
+            if !action.is_user_gesture() {
+                return false;
             }
-            let per_run = start.elapsed() / runs;
-            println!(
-                "{:<22} {:>6.1} KB  {:>6.3} ms/Render  ({:.1} MB/s)",
-                path.rsplit('/').next().unwrap_or(path),
-                text.len() as f64 / 1024.0,
-                per_run.as_secs_f64() * 1000.0,
-                (text.len() as f64 / 1e6) / per_run.as_secs_f64()
-            );
+            let Some(uri) = action.request().and_then(|req| req.uri()) else {
+                return false;
+            };
+
+            if uri.starts_with("http://")
+                || uri.starts_with("https://")
+                || uri.starts_with("mailto:")
+            {
+                let _ = gtk::gio::AppInfo::launch_default_for_uri(
+                    &uri,
+                    gtk::gio::AppLaunchContext::NONE,
+                );
+                decision.ignore();
+                return true;
+            }
+
+            if uri.starts_with("file://") {
+                // Reine Anker-Sprünge werden schon in JS behandelt; zur Sicherheit blocken.
+                let clean_uri = uri.split('#').next().unwrap_or(&uri);
+                if let Some(path) = gtk::gio::File::for_uri(clean_uri).path()
+                    && path.is_file()
+                {
+                    if is_markdown_or_text(&path) {
+                        if let Some(cb) = on_open_file.borrow().as_ref() {
+                            cb(path);
+                        }
+                    } else {
+                        let _ = gtk::gio::AppInfo::launch_default_for_uri(
+                            clean_uri,
+                            gtk::gio::AppLaunchContext::NONE,
+                        );
+                    }
+                }
+                decision.ignore();
+                return true;
+            }
+
+            false
+        });
+
+        let shell = shell_html(
+            &style(dark, background, foreground),
+            base_uri.as_deref().unwrap_or("file:///"),
+            full_width,
+        );
+        inner.view.load_html(&shell, Some("file:///"));
+        inner
+    }
+
+    fn set_theme(&self, dark: bool, background: &str, foreground: &str) {
+        if let Ok(color) = gtk::gdk::RGBA::parse(background) {
+            self.view.set_background_color(&color);
+        }
+        let css = style(dark, background, foreground);
+        if self.ready.get() {
+            let payload = serde_json::to_string(&css).unwrap_or_default();
+            self.eval(&format!("window.__setStyle({payload});"));
+        } else {
+            *self.pending_style.borrow_mut() = Some(css);
         }
     }
 
-    #[test]
-    fn soft_break_joins_with_space() {
-        let lines = render_with_rule("ein\nzwei\n", 76);
-        assert_eq!(lines.len(), 1);
-        assert_eq!(lines[0].text, "ein zwei");
+    fn set_base_uri(&self, base_uri: Option<String>) {
+        let base = base_uri.unwrap_or_else(|| "file:///".to_string());
+        if self.ready.get() {
+            let payload = serde_json::to_string(&base).unwrap_or_default();
+            self.eval(&format!("document.querySelector('base').href = {payload};"));
+        } else {
+            *self.pending_base.borrow_mut() = Some(base);
+        }
+    }
+
+    fn set_full_width(&self, full_width: bool) {
+        self.pending_full_width.set(full_width);
+        if self.ready.get() {
+            self.apply_full_width_js(full_width);
+        }
+    }
+
+    fn apply_full_width_js(&self, full_width: bool) {
+        let flag = if full_width { "true" } else { "false" };
+        self.eval(&format!("window.__setFullWidth({flag});"));
+    }
+
+    fn set_gpu(&self, enabled: bool) {
+        self.settings.set_hardware_acceleration_policy(if enabled {
+            webkit6::HardwareAccelerationPolicy::Always
+        } else {
+            webkit6::HardwareAccelerationPolicy::Never
+        });
+    }
+
+    fn apply_blocks(&self, blocks: Vec<BlockHtml>) {
+        if self.ready.get() {
+            self.send_patch(&blocks);
+        } else {
+            *self.pending_blocks.borrow_mut() = Some(blocks);
+        }
+    }
+
+    fn send_patch(&self, blocks: &[BlockHtml]) {
+        let lines: Vec<usize> = blocks.iter().map(|b| b.line).collect();
+        let htmls: Vec<&str> = blocks.iter().map(|b| b.html.as_str()).collect();
+        let lines_json = serde_json::to_string(&lines).unwrap_or_else(|_| "[]".to_string());
+        let htmls_json = serde_json::to_string(&htmls).unwrap_or_else(|_| "[]".to_string());
+        self.eval(&format!("window.__patch({lines_json}, {htmls_json});"));
+    }
+
+    fn eval(&self, script: &str) {
+        let debug = std::env::var_os("MARKDOWN_EASY_DEBUG").is_some();
+        self.view.evaluate_javascript(
+            script,
+            None,
+            None,
+            gtk::gio::Cancellable::NONE,
+            move |result| {
+                if debug && let Err(error) = result {
+                    eprintln!("[js] Fehler: {error}");
+                }
+            },
+        );
     }
 }
+
+fn is_markdown_or_text(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdown" | "mkd" | "txt"
+            )
+        })
+}
+
+fn default_palette(dark: bool) -> (&'static str, &'static str) {
+    if dark {
+        ("#1e2227", "#dcdfe4")
+    } else {
+        ("#ffffff", "#1f2328")
+    }
+}
+
+// ------------------------------------------------------------- HTML-Hülle & JS
+
+fn shell_html(css: &str, base_uri: &str, full_width: bool) -> String {
+    let body_class = if full_width { "full-width" } else { "" };
+    SHELL
+        .replace("$BASE$", base_uri)
+        .replace("$CSS$", css)
+        .replace("$BODY_CLASS$", body_class)
+}
+
+const SHELL: &str = r#"<!doctype html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<base href="$BASE$">
+<style id="style">$CSS$</style>
+</head>
+<body class="$BODY_CLASS$">
+<article id="document"></article>
+<script>
+let prevHtml = [];
+
+window.__patch = function (lines, htmls) {
+  const root = document.getElementById('document');
+  for (let i = 0; i < htmls.length; i++) {
+    let wrapper = root.children[i];
+    if (!wrapper) {
+      wrapper = document.createElement('div');
+      wrapper.className = 'md-block';
+      wrapper.dataset.line = lines[i];
+      wrapper.innerHTML = htmls[i];
+      root.appendChild(wrapper);
+    } else {
+      if (prevHtml[i] !== htmls[i]) {
+        wrapper.innerHTML = htmls[i];
+      }
+      if (wrapper.dataset.line != lines[i]) {
+        wrapper.dataset.line = lines[i];
+      }
+    }
+  }
+  while (root.children.length > htmls.length) {
+    root.lastElementChild.remove();
+  }
+  prevHtml = htmls;
+  reportTopLine();
+};
+
+let scrollTick = false;
+function reportTopLine() {
+  const blocks = document.getElementById('document').children;
+  if (!blocks.length) { document.title = '1'; return; }
+  const probeY = window.scrollY + 32;
+  let line = blocks[0].dataset.line || '1';
+  for (let i = 0; i < blocks.length; i++) {
+    if (blocks[i].offsetTop <= probeY) {
+      line = blocks[i].dataset.line || line;
+    } else {
+      break;
+    }
+  }
+  document.title = String(line);
+}
+window.addEventListener('scroll', function () {
+  if (scrollTick) return;
+  scrollTick = true;
+  requestAnimationFrame(function () {
+    scrollTick = false;
+    reportTopLine();
+  });
+}, { passive: true });
+
+window.__setStyle = function (css) {
+  document.getElementById('style').textContent = css;
+};
+
+window.__setFullWidth = function (enabled) {
+  document.body.classList.toggle('full-width', !!enabled);
+};
+
+window.__scrollToLine = function (targetLine, fractionFallback) {
+  const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
+  if (maxScroll <= 0) return;
+  if (fractionFallback <= 0.002) { window.scrollTo(0, 0); return; }
+  if (fractionFallback >= 0.998) { window.scrollTo(0, maxScroll); return; }
+
+  const blocks = document.getElementById('document').children;
+  if (!blocks.length) {
+    window.scrollTo(0, maxScroll * fractionFallback);
+    return;
+  }
+
+  let prev = blocks[0];
+  let prevLine = Number(prev.dataset.line || 1);
+  if (targetLine <= prevLine) {
+    window.scrollTo(0, Math.max(0, prev.offsetTop - 24));
+    return;
+  }
+
+  for (let i = 1; i < blocks.length; i++) {
+    const cur = blocks[i];
+    const curLine = Number(cur.dataset.line || prevLine);
+    if (curLine >= targetLine) {
+      const span = Math.max(1, curLine - prevLine);
+      const t = Math.min(1, Math.max(0, (targetLine - prevLine) / span));
+      const y = prev.offsetTop + t * (cur.offsetTop - prev.offsetTop) - 24;
+      window.scrollTo(0, Math.min(maxScroll, Math.max(0, y)));
+      return;
+    }
+    prev = cur;
+    prevLine = curLine;
+  }
+
+  const tailOffset = prev.offsetTop + prev.offsetHeight * 0.5 - 24;
+  window.scrollTo(0, Math.min(maxScroll, Math.max(0, tailOffset)));
+};
+
+window.__scrollToId = function (id) {
+  const target = document.getElementById(id);
+  if (!target) return;
+  target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  target.classList.remove('heading-flash');
+  void target.offsetWidth;
+  target.classList.add('heading-flash');
+};
+
+function copyToClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+  }
+  return Promise.resolve(fallbackCopy(text));
+}
+
+function fallbackCopy(text) {
+  const area = document.createElement('textarea');
+  area.value = text;
+  area.style.position = 'fixed';
+  area.style.opacity = '0';
+  document.body.appendChild(area);
+  area.focus();
+  area.select();
+  try { document.execCommand('copy'); } catch (_) {}
+  area.remove();
+}
+
+document.addEventListener('click', function (ev) {
+  const copyBtn = ev.target.closest('.copy-btn');
+  if (copyBtn) {
+    ev.preventDefault();
+    const code = copyBtn.closest('.code-block')?.querySelector('code');
+    if (!code) return;
+    copyToClipboard(code.innerText).then(() => {
+      const orig = copyBtn.textContent;
+      copyBtn.textContent = '✓ Kopiert';
+      copyBtn.classList.add('copied');
+      setTimeout(() => {
+        copyBtn.textContent = orig;
+        copyBtn.classList.remove('copied');
+      }, 1600);
+    });
+    return;
+  }
+
+  const link = ev.target.closest('a');
+  if (!link) return;
+  const rawHref = link.getAttribute('href') || '';
+  if (rawHref.startsWith('#') && rawHref.length > 1) {
+    ev.preventDefault();
+    const id = decodeURIComponent(rawHref.slice(1));
+    window.__scrollToId(id);
+  }
+});
+</script>
+</body>
+</html>"#;
+
+// ------------------------------------------------------------- Lesetypografie & CSS
+
+fn style(dark: bool, background: &str, foreground: &str) -> String {
+    let (muted, border, subtle_bg, code_bg, link, row_hover, flash_bg) = if dark {
+        (
+            "rgba(255,255,255,0.64)",
+            "rgba(255,255,255,0.14)",
+            "rgba(255,255,255,0.06)",
+            "rgba(0,0,0,0.28)",
+            "#78aeed",
+            "rgba(255,255,255,0.055)",
+            "rgba(120,174,237,0.22)",
+        )
+    } else {
+        (
+            "#57606a",
+            "rgba(31,35,40,0.14)",
+            "rgba(31,35,40,0.05)",
+            "rgba(31,35,40,0.04)",
+            "#0969da",
+            "rgba(31,35,40,0.045)",
+            "rgba(9,105,218,0.14)",
+        )
+    };
+
+    TEMPLATE
+        .replace("$BG$", background)
+        .replace("$FG$", foreground)
+        .replace("$MUTED$", muted)
+        .replace("$BORDER$", border)
+        .replace("$SUBTLE$", subtle_bg)
+        .replace("$CODEBG$", code_bg)
+        .replace("$LINK$", link)
+        .replace("$ROW_HOVER$", row_hover)
+        .replace("$FLASH$", flash_bg)
+}
+
+const TEMPLATE: &str = r#"
+:root {
+  --content-max: 800px;
+  --pad-x: clamp(20px, 4vw, 48px);
+}
+body.full-width {
+  --content-max: 100%;
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: 20px; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: $BG$;
+  color: $FG$;
+}
+body {
+  font-family: system-ui, -apple-system, "Inter", "Noto Sans", "Ubuntu", "Cantarell", sans-serif;
+  font-size: 16px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+article#document {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: 36px var(--pad-x) 76px var(--pad-x);
+  overflow-wrap: break-word;
+}
+.md-block > :first-child { margin-top: 0; }
+
+h1, h2, h3, h4, h5, h6 {
+  font-weight: 650;
+  line-height: 1.25;
+  margin: 0 0 12px 0;
+  text-wrap: balance;
+}
+.md-block + .md-block h1 { margin-top: 28px; }
+.md-block + .md-block h2 { margin-top: 26px; }
+.md-block + .md-block h3 { margin-top: 22px; }
+.md-block + .md-block h4,
+.md-block + .md-block h5,
+.md-block + .md-block h6 { margin-top: 18px; }
+
+h1 { font-size: 2em; padding-bottom: 0.28em; border-bottom: 1px solid $BORDER$; }
+h2 { font-size: 1.5em; padding-bottom: 0.24em; border-bottom: 1px solid $BORDER$; }
+h3 { font-size: 1.25em; }
+h4 { font-size: 1.08em; }
+h5 { font-size: 0.96em; }
+h6 { font-size: 0.88em; color: $MUTED$; }
+
+@keyframes flashHeading {
+  0%   { background-color: $FLASH$; border-radius: 4px; }
+  100% { background-color: transparent; }
+}
+.heading-flash {
+  animation: flashHeading 1.2s ease-out;
+}
+
+p { margin: 0 0 14px 0; }
+a { color: $LINK$; text-decoration: none; text-underline-offset: 2px; }
+a:hover { text-decoration: underline; }
+strong { font-weight: 650; }
+hr { border: 0; height: 1px; background: $BORDER$; margin: 28px 0; }
+
+blockquote {
+  margin: 16px 0;
+  padding: 2px 0 2px 16px;
+  border-left: 4px solid $BORDER$;
+  color: $MUTED$;
+}
+blockquote > :last-child { margin-bottom: 0; }
+
+/* GFM-Hinweisboxen ([!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION]) */
+.markdown-alert {
+  margin: 16px 0;
+  padding: 12px 16px;
+  border-left: 4px solid $LINK$;
+  border-radius: 0 6px 6px 0;
+  background: $SUBTLE$;
+  color: $FG$;
+}
+.markdown-alert > :last-child { margin-bottom: 0; }
+.markdown-alert-title {
+  font-weight: 650;
+  margin: 0 0 6px 0;
+  font-size: 0.95em;
+}
+.markdown-alert-note      { border-left-color: #2f81f7; }
+.markdown-alert-note .markdown-alert-title      { color: #2f81f7; }
+.markdown-alert-tip       { border-left-color: #2ea043; }
+.markdown-alert-tip .markdown-alert-title       { color: #2ea043; }
+.markdown-alert-important { border-left-color: #8957e5; }
+.markdown-alert-important .markdown-alert-title { color: #8957e5; }
+.markdown-alert-warning   { border-left-color: #d29922; }
+.markdown-alert-warning .markdown-alert-title   { color: #d29922; }
+.markdown-alert-caution   { border-left-color: #f85149; }
+.markdown-alert-caution .markdown-alert-title   { color: #f85149; }
+
+ul, ol { margin: 0 0 14px 0; padding-left: 1.75em; }
+li { margin-top: 4px; }
+li > p { margin-bottom: 8px; }
+li::marker { color: $MUTED$; }
+dl { margin: 0 0 14px 0; }
+dt { font-weight: 650; margin-top: 10px; }
+dd { margin: 4px 0 8px 1.5em; color: $MUTED$; }
+
+input[type="checkbox"] {
+  margin: 0 0.45em 0.12em 0;
+  vertical-align: middle;
+  accent-color: $LINK$;
+}
+
+code, samp {
+  font-family: "JetBrains Mono", "Fira Code", "Source Code Pro", ui-monospace, monospace;
+  font-size: 0.88em;
+  background: $SUBTLE$;
+  border: 1px solid $BORDER$;
+  border-radius: 5px;
+  padding: 0.14em 0.36em;
+}
+kbd {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.82em;
+  background: $SUBTLE$;
+  border: 1px solid $BORDER$;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: 0.12em 0.42em;
+}
+
+/* Codeblöcke mit Sprach-Label & Kopieren-Schaltfläche */
+.code-block {
+  position: relative;
+  margin: 16px 0;
+  border: 1px solid $BORDER$;
+  border-radius: 8px;
+  background: $CODEBG$;
+  overflow: hidden;
+}
+.code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px 5px 14px;
+  border-bottom: 1px solid $BORDER$;
+  background: $SUBTLE$;
+  font-size: 0.78em;
+}
+.code-lang {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  color: $MUTED$;
+  text-transform: lowercase;
+  user-select: none;
+}
+.copy-btn {
+  appearance: none;
+  border: 1px solid $BORDER$;
+  background: $BG$;
+  color: $MUTED$;
+  font: inherit;
+  font-size: 12px;
+  padding: 2px 9px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.copy-btn:hover {
+  color: $FG$;
+  border-color: $MUTED$;
+}
+.copy-btn.copied {
+  color: #2ea043;
+  border-color: #2ea043;
+}
+.copy-btn.floating {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  opacity: 0;
+}
+.code-block:hover .copy-btn.floating {
+  opacity: 1;
+}
+.code-block pre {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  line-height: 1.5;
+  font-size: 0.9em;
+}
+pre code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: 1em;
+  color: $FG$;
+}
+pre code span { background: none !important; }
+
+/* Tabellen: sauber scrollbar auf schmaler Spalte, volle Entfaltung bei Vollbreite */
+.table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  margin: 18px 0;
+  border-radius: 6px;
+}
+table {
+  border-collapse: collapse;
+  width: auto;
+  min-width: 0;
+  font-size: 0.94em;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+body.full-width table {
+  max-width: none;
+}
+th, td {
+  border: 1px solid $BORDER$;
+  padding: 8px 13px;
+}
+th {
+  font-weight: 650;
+  background: $SUBTLE$;
+}
+tbody tr:nth-child(2n) td {
+  background: rgba(127,127,127,0.035);
+}
+tbody tr:hover td {
+  background: $ROW_HOVER$;
+}
+
+img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+
+/* Mathe-Ausdrücke */
+.math-inline {
+  font-family: "Cambria Math", "STIX Two Math", ui-monospace, monospace;
+  font-size: 0.96em;
+}
+.math-display {
+  display: block;
+  overflow-x: auto;
+  padding: 10px 14px;
+  margin: 12px 0;
+  background: $SUBTLE$;
+  border-radius: 6px;
+  font-family: "Cambria Math", "STIX Two Math", ui-monospace, monospace;
+  text-align: center;
+}
+
+sup, sub { font-size: 0.75em; line-height: 0; }
+sup { vertical-align: super; }
+sub { vertical-align: sub; }
+
+.footnotes-sep { margin-top: 36px; }
+.footnote-definition {
+  font-size: 0.92em;
+  color: $MUTED$;
+  margin-bottom: 8px;
+}
+.footnote-definition p { display: inline; margin: 0; }
+.footnote-definition sup { color: $FG$; margin-right: 6px; font-weight: 600; }
+
+@media print {
+  :root, body.full-width { --content-max: 100%; }
+  html, body { background: #ffffff !important; color: #000000 !important; }
+  article#document { padding: 0; }
+  .copy-btn { display: none !important; }
+  a { color: #000000; text-decoration: underline; }
+  pre, table, blockquote, .markdown-alert { break-inside: avoid; }
+  h1, h2, h3, h4 { break-after: avoid; }
+}
+"#;

@@ -1,4 +1,4 @@
-//! Winzige Persistenz ohne GSettings-Schema und ohne zusätzliche Crates.
+//! Schlanke Persistenz ohne GSettings-Schema und ohne zusätzliche Crates.
 //!
 //! Format: `key=value` pro Zeile in `$XDG_CONFIG_HOME/markdown-easy/config.ini`.
 
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use crate::zoom::{DEFAULT_LEVEL, STEPS};
 
-/// Ansicht beim Öffnen eines Dokuments.
+/// Ansicht eines Dokuments.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewMode {
     Editor,
@@ -32,9 +32,9 @@ impl ViewMode {
 
     pub fn tooltip(self) -> &'static str {
         match self {
-            ViewMode::Editor => "Nur Quelltext",
-            ViewMode::Split => "Quelltext und Vorschau",
-            ViewMode::Viewer => "Nur Vorschau",
+            ViewMode::Editor => "Quelltext bearbeiten (Ctrl+1)",
+            ViewMode::Split => "Quelltext und Vorschau nebeneinander (Ctrl+2)",
+            ViewMode::Viewer => "Lesemodus (Ctrl+3)",
         }
     }
 
@@ -71,33 +71,7 @@ impl ViewMode {
     }
 }
 
-/// Wer rendert die Vorschau?
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Renderer {
-    /// HTML in WebKitGTK (wie Apostrophe) – volle CSS-Treue.
-    Web,
-    /// Natives GtkTextView – weniger Speicher, keine Bilder.
-    Native,
-}
-
-impl Renderer {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Renderer::Web => "web",
-            Renderer::Native => "native",
-        }
-    }
-
-    pub fn parse(value: &str) -> Option<Self> {
-        match value {
-            "web" | "html" | "webkit" => Some(Renderer::Web),
-            "native" | "gtk" => Some(Renderer::Native),
-            _ => None,
-        }
-    }
-}
-
-/// Design: dem System folgen oder es erzwingen.
+/// Farbschema: dem System folgen oder explizit erzwingen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeMode {
     System,
@@ -127,6 +101,7 @@ impl ThemeMode {
             ThemeMode::Light => "Hell",
         }
     }
+
     pub fn icon(self) -> &'static str {
         match self {
             ThemeMode::System => "preferences-system-symbolic",
@@ -138,12 +113,12 @@ impl ThemeMode {
 
 pub struct Settings {
     path: PathBuf,
-    values: HashMap<String, String>,
     pub zoom: usize,
     pub view: ViewMode,
     pub theme: ThemeMode,
-    pub renderer: Renderer,
-    /// GPU-Beschleunigung (GTK-Renderer und WebKit).
+    /// Volle Seitenbreite statt begrenzter Lesespalte (ideal für breite Tabellen).
+    pub full_width: bool,
+    /// GPU-Beschleunigung für GTK und WebKit.
     pub gpu: bool,
     pub width: i32,
     pub height: i32,
@@ -152,48 +127,36 @@ pub struct Settings {
 
 impl Settings {
     pub fn load() -> Self {
-        let path = config_path();
+        Self::load_from(config_path())
+    }
+
+    fn load_from(path: PathBuf) -> Self {
         let mut settings = Settings {
             path,
-            values: HashMap::new(),
             zoom: DEFAULT_LEVEL,
-            // Beim Öffnen eines Dokuments startet Markdown Easy in der Ansicht.
             view: ViewMode::Viewer,
             theme: ThemeMode::System,
-            renderer: Renderer::Web,
+            full_width: false,
             gpu: true,
-            width: 1180,
-            height: 820,
-            paned: 620,
+            width: 1220,
+            height: 840,
+            paned: 600,
         };
 
         let Ok(text) = std::fs::read_to_string(&settings.path) else {
             return settings;
         };
+        let map = parse_ini(&text);
 
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-                continue;
-            }
-            if let Some((key, value)) = line.split_once('=') {
-                settings
-                    .values
-                    .insert(key.trim().to_string(), value.trim().to_string());
-            }
+        if let Some(zoom) = map.get("zoom").and_then(|v| v.parse::<usize>().ok()) {
+            settings.zoom = zoom.min(STEPS.len() - 1);
         }
-
-        settings.zoom = settings
-            .get_usize("zoom")
-            .unwrap_or(settings.zoom)
-            .min(STEPS.len() - 1);
-        settings.view = settings
+        settings.view = map
             .get("view")
-            .and_then(ViewMode::parse)
-            // Migration: alte Versionen kannten nur preview=0/1
+            .and_then(|v| ViewMode::parse(v))
             .or_else(|| {
-                settings.get("preview").map(|value| {
-                    if matches!(value, "1" | "true" | "yes" | "on") {
+                map.get("preview").map(|v| {
+                    if parse_bool(v) {
                         ViewMode::Split
                     } else {
                         ViewMode::Editor
@@ -201,72 +164,70 @@ impl Settings {
                 })
             })
             .unwrap_or(settings.view);
-        settings.theme = settings
-            .get("theme")
-            .and_then(ThemeMode::parse)
-            .unwrap_or(settings.theme);
-        settings.renderer = settings
-            .get("renderer")
-            .and_then(Renderer::parse)
-            .unwrap_or(settings.renderer);
-        settings.gpu = settings
-            .get("gpu")
-            .map(|value| matches!(value, "1" | "true" | "yes" | "on"))
-            .unwrap_or(settings.gpu);
-        settings.width = settings
-            .get_i32("width")
-            .unwrap_or(settings.width)
-            .clamp(480, 8000);
-        settings.height = settings
-            .get_i32("height")
-            .unwrap_or(settings.height)
-            .clamp(360, 5000);
-        settings.paned = settings.get_i32("paned").unwrap_or(settings.paned).max(160);
+        if let Some(theme) = map.get("theme").and_then(|v| ThemeMode::parse(v)) {
+            settings.theme = theme;
+        }
+        if let Some(fw) = map.get("full_width") {
+            settings.full_width = parse_bool(fw);
+        }
+        if let Some(gpu) = map.get("gpu") {
+            settings.gpu = parse_bool(gpu);
+        }
+        if let Some(w) = map.get("width").and_then(|v| v.parse::<i32>().ok()) {
+            settings.width = w.clamp(480, 8000);
+        }
+        if let Some(h) = map.get("height").and_then(|v| v.parse::<i32>().ok()) {
+            settings.height = h.clamp(360, 5000);
+        }
+        if let Some(p) = map.get("paned").and_then(|v| v.parse::<i32>().ok()) {
+            settings.paned = p.max(180);
+        }
         settings
     }
 
-    pub fn save(&mut self) {
-        self.store("zoom", self.zoom.to_string());
-        self.store("view", self.view.as_str().to_string());
-        self.store("theme", self.theme.as_str().to_string());
-        self.store("renderer", self.renderer.as_str().to_string());
-        self.store("gpu", if self.gpu { "1" } else { "0" }.to_string());
-        self.store("width", self.width.to_string());
-        self.store("height", self.height.to_string());
-        self.store("paned", self.paned.to_string());
-
+    pub fn save(&self) {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let mut body = String::from("# Markdown Easy – Einstellungen\n");
-        let mut keys: Vec<&String> = self.values.keys().collect();
-        keys.sort();
-        for key in keys {
-            if let Some(value) = self.values.get(key) {
-                body.push_str(key);
-                body.push('=');
-                body.push_str(value);
-                body.push('\n');
-            }
-        }
+        let body = format!(
+            "# Markdown Easy – Einstellungen\n\
+             full_width={}\n\
+             gpu={}\n\
+             height={}\n\
+             paned={}\n\
+             theme={}\n\
+             view={}\n\
+             width={}\n\
+             zoom={}\n",
+            u8::from(self.full_width),
+            u8::from(self.gpu),
+            self.height,
+            self.paned,
+            self.theme.as_str(),
+            self.view.as_str(),
+            self.width,
+            self.zoom,
+        );
         let _ = std::fs::write(&self.path, body);
     }
+}
 
-    fn store(&mut self, key: &str, value: String) {
-        self.values.insert(key.to_string(), value);
+fn parse_ini(text: &str) -> HashMap<&str, &str> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            map.insert(key.trim(), value.trim());
+        }
     }
+    map
+}
 
-    fn get(&self, key: &str) -> Option<&str> {
-        self.values.get(key).map(String::as_str)
-    }
-
-    fn get_usize(&self, key: &str) -> Option<usize> {
-        self.get(key).and_then(|value| value.parse().ok())
-    }
-
-    fn get_i32(&self, key: &str) -> Option<i32> {
-        self.get(key).and_then(|value| value.parse().ok())
-    }
+fn parse_bool(value: &str) -> bool {
+    matches!(value, "1" | "true" | "yes" | "on")
 }
 
 fn config_path() -> PathBuf {
@@ -275,4 +236,27 @@ fn config_path() -> PathBuf {
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("markdown-easy").join("config.ini")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_and_legacy_migration() {
+        let tmp = std::env::temp_dir().join(format!("md-easy-test-{}.ini", std::process::id()));
+        std::fs::write(&tmp, "preview=1\nfull_width=1\nzoom=99\nrenderer=native\n").unwrap();
+
+        let loaded = Settings::load_from(tmp.clone());
+        assert_eq!(loaded.view, ViewMode::Split);
+        assert!(loaded.full_width);
+        assert_eq!(loaded.zoom, STEPS.len() - 1);
+
+        loaded.save();
+        let saved_text = std::fs::read_to_string(&tmp).unwrap();
+        assert!(!saved_text.contains("renderer="));
+        assert!(saved_text.contains("full_width=1"));
+        assert!(saved_text.contains("view=split"));
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

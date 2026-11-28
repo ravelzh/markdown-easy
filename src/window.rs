@@ -1,9 +1,8 @@
-//! Fenster, Aktionen und Dokument-Lebenszyklus.
+//! Hauptfenster: Lesemodus, Editor, Suche, Gliederung und Vollbild-Steuerung.
 
 use std::cell::{Cell, RefCell};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 use gtk::glib::variant::ToVariant;
@@ -11,79 +10,90 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use sourceview5::prelude::*;
 
-use crate::preview::PREVIEW_LIMIT_CHARS;
+use crate::io::{
+    FileWatcher, SUPPORTED_PATTERNS, base_uri, is_markdown_path, mark_recent, read_file_async,
+    recent_files, write_file_async,
+};
+use crate::markdown::{DocStats, PREVIEW_LIMIT_CHARS};
+use crate::preview::Preview;
 use crate::settings::{Settings, ThemeMode, ViewMode};
 use crate::theme;
-use crate::viewer::Viewer;
 use crate::zoom::Zoom;
 
-struct Doc {
-    path: Option<PathBuf>,
-}
-
-pub struct Editor {
+pub struct AppWindow {
     window: gtk::ApplicationWindow,
     title: gtk::Label,
+    save_box: gtk::Box,
+    statusbar: gtk::Box,
     status_path: gtk::Label,
     status_stats: gtk::Label,
     buffer: sourceview5::Buffer,
     view: sourceview5::View,
     editor_scroller: gtk::ScrolledWindow,
     preview_scroller: gtk::ScrolledWindow,
-    viewer: Viewer,
+    preview: Preview,
+    paned: gtk::Paned,
     mode_buttons: Vec<gtk::ToggleButton>,
+    width_toggle: gtk::ToggleButton,
+    width_switch: RefCell<gtk::Switch>,
+    unfullscreen_button: gtk::Button,
+    toc_button: gtk::MenuButton,
+    toc_popover: gtk::Popover,
+    toc_list: gtk::Box,
+    open_popover: gtk::Popover,
+    open_list: gtk::Box,
     menu_button: gtk::MenuButton,
     menu_popover: gtk::Popover,
     menu_list: gtk::Box,
     theme_buttons: RefCell<Vec<gtk::ToggleButton>>,
+    zoom_button: RefCell<gtk::Button>,
     search_bar: gtk::Box,
     replace_row: gtk::Box,
     search_entry: gtk::SearchEntry,
+    case_toggle: gtk::ToggleButton,
     replace_entry: gtk::Entry,
     search_toggle: gtk::ToggleButton,
     match_label: gtk::Label,
-    zoom_button: RefCell<gtk::Button>,
-    open_popover: gtk::Popover,
-    open_list: gtk::Box,
     search_settings: sourceview5::SearchSettings,
     search_context: sourceview5::SearchContext,
-    paned: gtk::Paned,
     zoom: Zoom,
     settings: RefCell<Settings>,
-    doc: RefCell<Doc>,
+    path: RefCell<Option<PathBuf>>,
+    watcher: FileWatcher,
+    status_flash: RefCell<Option<String>>,
     mode: Cell<ViewMode>,
     theme_mode: Cell<ThemeMode>,
     original_theme_name: RefCell<Option<String>>,
     original_prefer_dark: Cell<bool>,
     saved_paned: Cell<i32>,
     preview_pending: Cell<bool>,
+    syncing_widgets: Cell<bool>,
     closing: Cell<bool>,
 }
 
 pub fn present(app: &gtk::Application, path: Option<PathBuf>) {
-    let editor = Editor::build(app);
+    let win = AppWindow::build(app);
     match path {
-        Some(path) => editor.load_path(path),
+        Some(path) => win.load_path(path),
         None => {
-            // Leeres Dokument: ohne Editor gäbe es nichts zu sehen.
-            editor.set_view_mode(ViewMode::Editor, false);
-            editor.schedule_preview();
+            // Leeres Dokument beginnt direkt im Quelltext-Editor.
+            win.set_view_mode(ViewMode::Editor, false);
+            win.schedule_preview();
         }
     }
-    editor.window.present();
+    win.window.present();
 }
 
-impl Editor {
+impl AppWindow {
     fn build(app: &gtk::Application) -> Rc<Self> {
         let settings = Settings::load();
 
-        // --- Quelldokument ---------------------------------------------------
+        // --- Quelltext-Editor ------------------------------------------------
         let buffer = sourceview5::Buffer::new(None::<&gtk::TextTagTable>);
         if let Some(language) = sourceview5::LanguageManager::default().language("markdown") {
             buffer.set_language(Some(&language));
         }
         buffer.set_highlight_syntax(true);
-        // Speicherdeckel: Undo-Historie ist der größte versteckte Speicherfresser.
         buffer.set_max_undo_levels(1000);
 
         let view = sourceview5::View::with_buffer(&buffer);
@@ -94,10 +104,10 @@ impl Editor {
         view.set_smart_backspace(true);
         view.set_tab_width(4);
         view.set_insert_spaces_instead_of_tabs(true);
-        view.set_top_margin(16);
-        view.set_bottom_margin(16);
-        view.set_left_margin(20);
-        view.set_right_margin(20);
+        view.set_top_margin(18);
+        view.set_bottom_margin(24);
+        view.set_left_margin(22);
+        view.set_right_margin(22);
 
         let editor_scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -106,15 +116,15 @@ impl Editor {
             .child(&view)
             .build();
 
-        // --- Vorschau --------------------------------------------------------
-        let viewer = Viewer::new(settings.renderer, theme::dark());
+        // --- Vorschau (verzögerte WebView) -----------------------------------
+        let preview = Preview::new(theme::dark(), settings.full_width, settings.gpu);
         let preview_scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .hexpand(true)
-            .child(&viewer.widget())
+            .child(&preview.widget())
             .build();
-        preview_scroller.add_css_class("preview-pane");
 
         let paned = gtk::Paned::builder()
             .orientation(gtk::Orientation::Horizontal)
@@ -126,16 +136,22 @@ impl Editor {
             .build();
         paned.set_position(settings.paned);
 
-        // --- Suche und Ersetzen ----------------------------------------------
+        // --- Such- und Ersetzen-Leiste ---------------------------------------
         let search_settings = sourceview5::SearchSettings::new();
         search_settings.set_wrap_around(true);
+        search_settings.set_case_sensitive(false);
         let search_context = sourceview5::SearchContext::new(&buffer, Some(&search_settings));
         search_context.set_highlight(true);
 
         let search_entry = gtk::SearchEntry::builder()
-            .placeholder_text("Suchen…")
+            .placeholder_text("Im Dokument suchen…")
             .width_chars(28)
             .hexpand(true)
+            .build();
+
+        let case_toggle = gtk::ToggleButton::builder()
+            .label("Aa")
+            .tooltip_text("Groß-/Kleinschreibung beachten")
             .build();
 
         let match_label = gtk::Label::new(None);
@@ -143,38 +159,47 @@ impl Editor {
 
         let prev_button = gtk::Button::builder()
             .icon_name("go-up-symbolic")
-            .tooltip_text("Vorheriger Treffer")
+            .tooltip_text("Vorheriger Treffer (Shift+F3)")
+            .action_name("win.search-prev")
             .build();
-        prev_button.set_action_name(Some("win.search-prev"));
 
         let next_button = gtk::Button::builder()
             .icon_name("go-down-symbolic")
-            .tooltip_text("Nächster Treffer")
+            .tooltip_text("Nächster Treffer (Enter / F3)")
+            .action_name("win.search-next")
             .build();
-        next_button.set_action_name(Some("win.search-next"));
 
         let close_button = gtk::Button::builder()
             .icon_name("window-close-symbolic")
             .tooltip_text("Suche schließen (Esc)")
+            .action_name("win.search-close")
             .build();
-        close_button.set_action_name(Some("win.search-close"));
 
         let search_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         search_row.append(&search_entry);
+        search_row.append(&case_toggle);
         search_row.append(&match_label);
         search_row.append(&prev_button);
         search_row.append(&next_button);
         search_row.append(&close_button);
 
         let replace_entry = gtk::Entry::builder()
-            .placeholder_text("Ersetzen…")
+            .placeholder_text("Ersetzen durch…")
             .hexpand(true)
             .build();
-        let replace_button = gtk::Button::with_label("Ersetzen");
-        replace_button.set_action_name(Some("win.replace"));
+        let replace_button = gtk::Button::builder()
+            .label("Ersetzen")
+            .action_name("win.replace")
+            .build();
+        let replace_all_button = gtk::Button::builder()
+            .label("Alle ersetzen")
+            .action_name("win.replace-all")
+            .build();
+
         let replace_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         replace_row.append(&replace_entry);
         replace_row.append(&replace_button);
+        replace_row.append(&replace_all_button);
         replace_row.set_visible(false);
 
         let search_bar = gtk::Box::new(gtk::Orientation::Vertical, 4);
@@ -183,45 +208,41 @@ impl Editor {
         search_bar.append(&search_row);
         search_bar.append(&replace_row);
 
-        // --- Kopfleiste (flach, an Apostrophe angelehnt) ---------------------
+        // --- Kopfleiste ------------------------------------------------------
         let header = gtk::HeaderBar::new();
         header.add_css_class("flat");
 
         let new_button = gtk::Button::builder()
             .icon_name("document-new-symbolic")
             .tooltip_text("Neues Dokument (Ctrl+N)")
+            .action_name("win.new")
             .build();
-        new_button.set_action_name(Some("win.new"));
         header.pack_start(&new_button);
 
-        // Öffnen mit Zuletzt-Liste
         let open_list = gtk::Box::new(gtk::Orientation::Vertical, 2);
         open_list.set_margin_top(8);
         open_list.set_margin_bottom(8);
         open_list.set_margin_start(8);
         open_list.set_margin_end(8);
-        let open_popover = gtk::Popover::new();
-        open_popover.set_child(Some(&open_list));
+        let open_popover = gtk::Popover::builder().child(&open_list).build();
         let open_button = gtk::MenuButton::builder()
             .label("Öffnen")
-            .tooltip_text("Öffnen (Ctrl+O)")
+            .tooltip_text("Datei öffnen oder zuletzt geöffnet (Ctrl+O)")
             .always_show_arrow(true)
             .popover(&open_popover)
             .build();
         header.pack_start(&open_button);
 
-        // Speichern + Speichern unter
         let save_button = gtk::Button::builder()
             .label("Speichern")
             .tooltip_text("Speichern (Ctrl+S)")
+            .action_name("win.save")
             .build();
-        save_button.set_action_name(Some("win.save"));
-
         let save_as_model = gio::Menu::new();
         save_as_model.append(Some("Speichern unter…"), Some("win.save-as"));
         let save_as_button = gtk::MenuButton::builder()
             .icon_name("pan-down-symbolic")
-            .tooltip_text("Speichern unter…")
+            .tooltip_text("Speichern unter… (Ctrl+Shift+S)")
             .menu_model(&save_as_model)
             .build();
 
@@ -236,10 +257,9 @@ impl Editor {
         title.set_ellipsize(pango::EllipsizeMode::Middle);
         header.set_title_widget(Some(&title));
 
-        // Umschalter: Editor / Beide / Ansicht
+        // Rechts: Ansicht-Umschalter, Volle Breite, Gliederung, Suche, Vollbild-Zurück, Menü
         let mode_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         mode_box.add_css_class("linked");
-        mode_box.set_tooltip_text(Some("Ansicht (F9 schaltet durch)"));
         let mut mode_buttons: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
         for mode in ViewMode::ALL {
             let button = gtk::ToggleButton::builder()
@@ -253,33 +273,68 @@ impl Editor {
             mode_buttons.push(button);
         }
 
-        // Menü: eigenes Popover mit Widgets (wie Apostrophe) – nur so lassen sich
-        // Icons und ein Design-Umschalter sauber darstellen.
+        let width_toggle = gtk::ToggleButton::builder()
+            .icon_name("object-flip-horizontal-symbolic")
+            .active(settings.full_width)
+            .tooltip_text("Volle Seitenbreite umschalten – ideal für große Tabellen (F8)")
+            .build();
+
+        let toc_list = gtk::Box::new(gtk::Orientation::Vertical, 1);
+        toc_list.set_margin_top(6);
+        toc_list.set_margin_bottom(6);
+        toc_list.set_margin_start(6);
+        toc_list.set_margin_end(6);
+        let toc_scroller = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .propagate_natural_width(true)
+            .max_content_height(420)
+            .min_content_width(240)
+            .max_content_width(420)
+            .child(&toc_list)
+            .build();
+        let toc_popover = gtk::Popover::builder().child(&toc_scroller).build();
+        let toc_button = gtk::MenuButton::builder()
+            .icon_name("view-list-symbolic")
+            .tooltip_text("Gliederung / Inhaltsverzeichnis (F7)")
+            .popover(&toc_popover)
+            .visible(false)
+            .build();
+
+        let search_toggle = gtk::ToggleButton::builder()
+            .icon_name("system-search-symbolic")
+            .tooltip_text("Suchen (Ctrl+F)")
+            .build();
+
+        let unfullscreen_button = gtk::Button::builder()
+            .icon_name("view-restore-symbolic")
+            .tooltip_text("Vollbild verlassen (F11 / Esc)")
+            .action_name("win.toggle-fullscreen")
+            .visible(false)
+            .build();
+
         let menu_list = gtk::Box::new(gtk::Orientation::Vertical, 1);
-        menu_list.set_width_request(304);
+        menu_list.set_width_request(308);
         menu_list.set_margin_top(10);
         menu_list.set_margin_bottom(10);
         menu_list.set_margin_start(10);
         menu_list.set_margin_end(10);
-        let menu_popover = gtk::Popover::new();
-        menu_popover.set_child(Some(&menu_list));
-
+        let menu_popover = gtk::Popover::builder().child(&menu_list).build();
         let menu_button = gtk::MenuButton::builder()
             .icon_name("open-menu-symbolic")
             .tooltip_text("Menü (F10)")
             .popover(&menu_popover)
             .build();
 
-        let search_toggle = gtk::ToggleButton::builder()
-            .icon_name("system-search-symbolic")
-            .tooltip_text("Suchen und Ersetzen (Ctrl+F)")
-            .build();
-
         header.pack_end(&menu_button);
+        header.pack_end(&unfullscreen_button);
         header.pack_end(&search_toggle);
+        header.pack_end(&toc_button);
+        header.pack_end(&width_toggle);
         header.pack_end(&mode_box);
+
         // --- Statusleiste ----------------------------------------------------
-        let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         statusbar.add_css_class("statusbar");
 
         let status_path = gtk::Label::new(Some("Neues Dokument"));
@@ -307,151 +362,152 @@ impl Editor {
             .build();
         window.set_titlebar(Some(&header));
 
-        // --- Zoom ------------------------------------------------------------
         let zoom = Zoom::new(settings.zoom);
         zoom.attach(&view, "zoom-editor", 14.5);
-        // Der Zoom der Vorschau läuft im Viewer (CSS bzw. WebKit-Faktor).
 
         let initial_view = settings.view;
         let initial_theme = settings.theme;
         let saved_paned = settings.paned;
         let original_theme_name = gtk::Settings::default()
-            .and_then(|settings| settings.gtk_theme_name())
+            .and_then(|s| s.gtk_theme_name())
             .map(|name| name.to_string());
-        let original_prefer_dark = gtk::Settings::default()
-            .map(|settings| settings.is_gtk_application_prefer_dark_theme())
-            .unwrap_or(false);
+        let original_prefer_dark =
+            gtk::Settings::default().is_some_and(|s| s.is_gtk_application_prefer_dark_theme());
 
-        let editor = Rc::new(Editor {
+        let win = Rc::new(AppWindow {
             window,
             title,
+            save_box,
+            statusbar,
             status_path,
             status_stats,
             buffer,
             view,
             editor_scroller,
             preview_scroller,
-            viewer,
+            preview,
+            paned,
             mode_buttons,
+            width_toggle,
+            width_switch: RefCell::new(gtk::Switch::new()),
+            unfullscreen_button,
+            toc_button,
+            toc_popover,
+            toc_list,
+            open_popover,
+            open_list,
             menu_button,
             menu_popover,
             menu_list,
             theme_buttons: RefCell::new(Vec::new()),
+            zoom_button: RefCell::new(gtk::Button::new()),
             search_bar,
             replace_row,
             search_entry,
+            case_toggle,
             replace_entry,
             search_toggle,
             match_label,
-            zoom_button: RefCell::new(gtk::Button::new()),
-            open_popover,
-            open_list,
             search_settings,
             search_context,
-            paned,
             zoom,
             settings: RefCell::new(settings),
-            doc: RefCell::new(Doc { path: None }),
+            path: RefCell::new(None),
+            watcher: FileWatcher::new(),
+            status_flash: RefCell::new(None),
             mode: Cell::new(initial_view),
             theme_mode: Cell::new(initial_theme),
             original_theme_name: RefCell::new(original_theme_name),
             original_prefer_dark: Cell::new(original_prefer_dark),
             saved_paned: Cell::new(saved_paned),
             preview_pending: Cell::new(false),
+            syncing_widgets: Cell::new(false),
             closing: Cell::new(false),
         });
 
-        editor.wire_actions();
-        editor.wire_events();
-        editor.build_menu();
-        editor.apply_gtk_theme(initial_theme);
-        editor.viewer.set_zoom(editor.zoom.percent());
-        editor.viewer.set_gpu(editor.settings.borrow().gpu);
-        editor.refresh_scheme();
-        editor.set_view_mode(initial_view, false);
-        editor.update_title();
-        editor.update_status();
-        editor
+        win.wire_actions();
+        win.wire_events();
+        win.build_menu();
+        win.apply_gtk_theme(initial_theme);
+        win.preview.set_zoom(win.zoom.percent());
+        win.refresh_scheme();
+        win.set_view_mode(initial_view, false);
+        win.update_chrome();
+        win.update_status();
+        win
     }
 
     // ------------------------------------------------------------- Aktionen
 
     fn wire_actions(self: &Rc<Self>) {
-        let action = gio::SimpleAction::new("new", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| s.new_document());
-        }
-        self.window.add_action(&action);
+        self.add_simple_action("new", |s| s.new_document());
+        self.add_simple_action("open", |s| s.open_dialog());
+        self.add_simple_action("save", |s| s.save(false, None));
+        self.add_simple_action("save-as", |s| s.save(true, None));
+        self.add_simple_action("print", |s| s.preview.print(&s.window));
+        self.add_simple_action("zoom-in", |s| {
+            if s.zoom.step(1) {
+                s.after_zoom();
+            }
+        });
+        self.add_simple_action("zoom-out", |s| {
+            if s.zoom.step(-1) {
+                s.after_zoom();
+            }
+        });
+        self.add_simple_action("zoom-reset", |s| {
+            if s.zoom.reset() {
+                s.after_zoom();
+            }
+        });
+        self.add_simple_action("view-editor", |s| s.set_view_mode(ViewMode::Editor, true));
+        self.add_simple_action("view-split", |s| s.set_view_mode(ViewMode::Split, true));
+        self.add_simple_action("view-viewer", |s| s.set_view_mode(ViewMode::Viewer, true));
+        self.add_simple_action("toggle-width", |s| {
+            s.set_full_width(!s.preview.is_full_width());
+        });
+        self.add_simple_action("toc", |s| {
+            if s.toc_button.is_visible() {
+                s.toc_button.popup();
+            }
+        });
+        self.add_simple_action("theme-cycle", |s| {
+            let next = match s.theme_mode.get() {
+                ThemeMode::System => ThemeMode::Dark,
+                ThemeMode::Dark => ThemeMode::Light,
+                ThemeMode::Light => ThemeMode::System,
+            };
+            s.set_theme_mode(next);
+        });
+        self.add_simple_action("find", |s| s.show_search(false));
+        self.add_simple_action("find-replace", |s| s.show_search(true));
+        self.add_simple_action("search-next", |s| s.find_step(true));
+        self.add_simple_action("search-prev", |s| s.find_step(false));
+        self.add_simple_action("search-close", |s| s.hide_search());
+        self.add_simple_action("replace", |s| s.replace_current());
+        self.add_simple_action("replace-all", |s| s.replace_all());
+        self.add_simple_action("toggle-fullscreen", |s| {
+            if s.window.is_fullscreen() {
+                s.window.unfullscreen();
+            } else {
+                s.window.fullscreen();
+            }
+        });
+        self.add_simple_action("menu", |s| s.menu_button.popup());
+        self.add_simple_action("quit", |s| s.window.close());
 
-        let action = gio::SimpleAction::new("open", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| s.open_dialog());
-        }
-        self.window.add_action(&action);
-
-        let action = gio::SimpleAction::new("save", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| s.save(false));
-        }
-        self.window.add_action(&action);
-
-        let action = gio::SimpleAction::new("save-as", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| s.save(true));
-        }
-        self.window.add_action(&action);
-
-        let action = gio::SimpleAction::new("zoom-in", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| {
-                if s.zoom.step(1) {
-                    s.after_zoom();
-                }
-            });
-        }
-        self.window.add_action(&action);
-
-        let action = gio::SimpleAction::new("zoom-out", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| {
-                if s.zoom.step(-1) {
-                    s.after_zoom();
-                }
-            });
-        }
-        self.window.add_action(&action);
-
-        let action = gio::SimpleAction::new("zoom-reset", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| {
-                if s.zoom.reset() {
-                    s.after_zoom();
-                }
-            });
-        }
-        self.window.add_action(&action);
-
-        // Ansicht: zustandsbehaftet, damit das Menü die aktive Zeile markiert.
-        // Ohne Parameter (F9) wird durchgeschaltet.
         let initial_view = self.mode.get().as_str();
-        let action = gio::SimpleAction::new_stateful(
+        let view_action = gio::SimpleAction::new_stateful(
             "view-mode",
             Some(glib::VariantTy::STRING),
             &initial_view.to_variant(),
         );
         {
             let s = self.clone();
-            action.connect_activate(move |action, parameter| {
-                let mode = match parameter.and_then(|value| value.get::<String>()) {
-                    Some(value) => match ViewMode::parse(&value) {
-                        Some(mode) => mode,
+            view_action.connect_activate(move |action, parameter| {
+                let mode = match parameter.and_then(|v| v.get::<String>()) {
+                    Some(val) => match ViewMode::parse(&val) {
+                        Some(m) => m,
                         None => return,
                     },
                     None => s.mode.get().next(),
@@ -460,157 +516,108 @@ impl Editor {
                 s.set_view_mode(mode, true);
             });
         }
-        self.window.add_action(&action);
+        self.window.add_action(&view_action);
+    }
 
-        let initial_theme = self.theme_mode.get().as_str();
-        let action = gio::SimpleAction::new_stateful(
-            "theme-mode",
-            Some(glib::VariantTy::STRING),
-            &initial_theme.to_variant(),
-        );
-        {
-            let s = self.clone();
-            action.connect_activate(move |action, parameter| {
-                let Some(value) = parameter.and_then(|value| value.get::<String>()) else {
-                    return;
-                };
-                let Some(mode) = ThemeMode::parse(&value) else {
-                    return;
-                };
-                action.set_state(&mode.as_str().to_variant());
-                s.set_theme_mode(mode);
-            });
-        }
-        self.window.add_action(&action);
-
-        for (name, mode) in [
-            ("view-editor", ViewMode::Editor),
-            ("view-split", ViewMode::Split),
-            ("view-viewer", ViewMode::Viewer),
-        ] {
-            let action = gio::SimpleAction::new(name, None);
-            let s = self.clone();
-            action.connect_activate(move |_, _| s.set_view_mode(mode, true));
-            self.window.add_action(&action);
-        }
-
-        let action = gio::SimpleAction::new("theme-cycle", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| {
-                let next = match s.theme_mode.get() {
-                    ThemeMode::System => ThemeMode::Dark,
-                    ThemeMode::Dark => ThemeMode::Light,
-                    ThemeMode::Light => ThemeMode::System,
-                };
-                s.set_theme_mode(next);
-            });
-        }
-        self.window.add_action(&action);
-
-        for (name, with_replace) in [("find", false), ("find-replace", true)] {
-            let action = gio::SimpleAction::new(name, None);
-            let s = self.clone();
-            action.connect_activate(move |_, _| s.show_search(with_replace));
-            self.window.add_action(&action);
-        }
-
-        for (name, forward) in [("search-next", true), ("search-prev", false)] {
-            let action = gio::SimpleAction::new(name, None);
-            let s = self.clone();
-            action.connect_activate(move |_, _| s.find_step(forward));
-            self.window.add_action(&action);
-        }
-
-        let action = gio::SimpleAction::new("search-close", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| s.hide_search());
-        }
-        self.window.add_action(&action);
-
-        let action = gio::SimpleAction::new("replace", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| s.replace_current());
-        }
-        self.window.add_action(&action);
-
-        let action = gio::SimpleAction::new("toggle-focus", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| {
-                if s.window.is_fullscreen() {
-                    s.window.unfullscreen();
-                } else {
-                    s.window.fullscreen();
-                }
-            });
-        }
-        self.window.add_action(&action);
-
-        let action = gio::SimpleAction::new("menu", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| {
-                s.menu_button.popup();
-                if std::env::var_os("MARKDOWN_EASY_DEBUG").is_some() {
-                    eprintln!(
-                        "[menu] popup: sichtbar={} parent={} kinder={}",
-                        s.menu_popover.is_visible(),
-                        s.menu_popover.parent().is_some(),
-                        s.menu_popover.child().is_some()
-                    );
-                }
-            });
-        }
-        self.window.add_action(&action);
-
-        let action = gio::SimpleAction::new("quit", None);
-        {
-            let s = self.clone();
-            action.connect_activate(move |_, _| s.window.close());
-        }
+    fn add_simple_action(self: &Rc<Self>, name: &str, handler: impl Fn(&Rc<Self>) + 'static) {
+        let action = gio::SimpleAction::new(name, None);
+        let s = self.clone();
+        action.connect_activate(move |_, _| handler(&s));
         self.window.add_action(&action);
     }
 
+    // ------------------------------------------------------------- Ereignisse
+
     fn wire_events(self: &Rc<Self>) {
         let s = self.clone();
-        self.buffer.connect_changed(move |_| {
-            s.schedule_preview();
-        });
+        self.buffer.connect_changed(move |_| s.schedule_preview());
 
         let s = self.clone();
         self.buffer
-            .connect_modified_changed(move |_| s.update_title());
+            .connect_modified_changed(move |_| s.update_chrome());
 
         for (index, button) in self.mode_buttons.iter().enumerate() {
             let s = self.clone();
             let mode = ViewMode::ALL[index];
-            button.connect_toggled(move |button| {
-                if button.is_active() && s.mode.get() != mode {
+            button.connect_toggled(move |btn| {
+                if !s.syncing_widgets.get() && btn.is_active() && s.mode.get() != mode {
                     s.set_view_mode(mode, true);
                 }
             });
         }
 
-        // Nur im Split-Modus ist die Trennposition eine echte Einstellung.
         let s = self.clone();
-        self.paned.connect_position_notify(move |paned| {
-            if s.mode.get() == ViewMode::Split {
-                s.saved_paned.set(paned.position().max(160));
+        self.width_toggle.connect_toggled(move |btn| {
+            if !s.syncing_widgets.get() {
+                s.set_full_width(btn.is_active());
             }
         });
 
+        let s = self.clone();
+        self.paned.connect_position_notify(move |paned| {
+            if s.mode.get() == ViewMode::Split {
+                s.saved_paned.set(paned.position().max(180));
+            }
+        });
+
+        // Vollbild-Status: Statusleiste ausblenden, Zurück-Knopf in Kopfleiste zeigen.
+        let s = self.clone();
+        self.window.connect_fullscreened_notify(move |_| {
+            s.update_chrome();
+        });
+
+        // Escape: erst Suche schließen, im Vollbild-Lesemodus auch Vollbild verlassen.
+        let key_ctl = gtk::EventControllerKey::new();
+        key_ctl.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let s = self.clone();
+            key_ctl.connect_key_pressed(move |_, key, _, _| {
+                if key == gdk::Key::Escape {
+                    if s.search_bar.is_visible() {
+                        s.hide_search();
+                        return glib::Propagation::Stop;
+                    }
+                    if s.window.is_fullscreen() && !s.mode.get().shows_editor() {
+                        s.window.unfullscreen();
+                        return glib::Propagation::Stop;
+                    }
+                }
+                glib::Propagation::Proceed
+            });
+        }
+        self.window.add_controller(key_ctl);
+
+        // Klick auf lokale Markdown-Links in der Vorschau öffnet das Zieldokument.
+        {
+            let s = self.clone();
+            self.preview.connect_open_file(move |target| {
+                s.confirm_unsaved_then(move |w| w.load_path(target))
+            });
+        }
+
+        // Trefferzahl aus der WebKit-Lesesuche übernehmen.
+        {
+            let s = self.clone();
+            self.preview.connect_search_count(move |count| {
+                if !s.mode.get().shows_editor() {
+                    s.set_match_count_text(count.map(|c| c as i32));
+                }
+            });
+        }
+
         self.wire_scroll_sync();
         self.wire_zoom_wheel(&self.view);
-        self.wire_zoom_wheel(&self.viewer.widget());
+        self.wire_zoom_wheel(&self.preview.widget());
+        self.wire_drag_and_drop();
         self.wire_close();
 
-        // Suche
+        // Suche & Ersetzen
         let s = self.clone();
-        self.search_toggle.connect_toggled(move |button| {
-            if button.is_active() {
+        self.search_toggle.connect_toggled(move |btn| {
+            if s.syncing_widgets.get() {
+                return;
+            }
+            if btn.is_active() {
                 s.show_search(false);
             } else {
                 s.hide_search();
@@ -620,6 +627,12 @@ impl Editor {
         let s = self.clone();
         self.search_entry
             .connect_search_changed(move |_| s.apply_search_text());
+
+        let s = self.clone();
+        self.case_toggle.connect_toggled(move |btn| {
+            s.search_settings.set_case_sensitive(btn.is_active());
+            s.apply_search_text();
+        });
 
         let s = self.clone();
         self.search_entry
@@ -633,21 +646,27 @@ impl Editor {
         self.replace_entry
             .connect_activate(move |_| s.replace_current());
 
-        // Trefferzahl wird asynchron berechnet: Property-Änderung nachziehen.
         let s = self.clone();
         self.search_context
-            .connect_occurrences_count_notify(move |_| s.update_match_label());
+            .connect_occurrences_count_notify(move |_| {
+                if s.mode.get().shows_editor() {
+                    s.update_editor_match_label();
+                }
+            });
 
-        // „Öffnen“-Popover: Zuletzt-Liste bei jedem Öffnen neu aufbauen.
+        // Popover bei Bedarf frisch füllen.
         let s = self.clone();
         self.open_popover
             .connect_show(move |_| s.refresh_open_popover());
 
-        // Theme-Wechsel zur Laufzeit übernehmen (hell <-> dunkel, Theme-Editor).
+        let s = self.clone();
+        self.toc_popover
+            .connect_show(move |_| s.refresh_toc_popover());
+
+        // System-Theme live verfolgen.
         let s = self.clone();
         theme::watch(move || s.refresh_scheme());
 
-        // Nach dem ersten Map ist der Style aufgelöst: Farben nachziehen.
         let s = self.clone();
         self.window.connect_map(move |_| {
             s.log_backends();
@@ -659,10 +678,15 @@ impl Editor {
         });
     }
 
-    /// Ansicht umschalten. `persist` steuert, ob die Wahl gespeichert wird
-    /// (beim Start mit leerem Dokument nicht, damit die Vorgabe erhalten bleibt).
+    // --------------------------------------------------- Ansicht & Vollbreite
+
     fn set_view_mode(self: &Rc<Self>, mode: ViewMode, persist: bool) {
-        self.mode.set(mode);
+        let previous_mode = self.mode.replace(mode);
+        let reader_line = (!previous_mode.shows_editor() && mode.shows_editor())
+            .then(|| self.preview.current_line())
+            .flatten();
+        let sync_from_editor = previous_mode == ViewMode::Editor && mode.shows_preview();
+
         if persist {
             self.settings.borrow_mut().view = mode;
         }
@@ -672,58 +696,168 @@ impl Editor {
         if mode == ViewMode::Split {
             self.paned.set_position(self.saved_paned.get());
         }
+
+        self.syncing_widgets.set(true);
         for (index, button) in self.mode_buttons.iter().enumerate() {
             button.set_active(index == mode.index());
         }
+        self.syncing_widgets.set(false);
+
         if let Some(action) = self
             .window
             .lookup_action("view-mode")
-            .and_then(|action| action.downcast::<gio::SimpleAction>().ok())
+            .and_then(|a| a.downcast::<gio::SimpleAction>().ok())
         {
             action.set_state(&mode.as_str().to_variant());
         }
-        if mode.shows_preview() {
-            self.viewer.fit_width();
+
+        self.update_chrome();
+
+        // Leseposition nahtlos zwischen Lesemodus und Quelltext übergeben.
+        if let Some(line) = reader_line.filter(|&l| l > 1)
+            && let Some(mut iter) = self.buffer.iter_at_line((line - 1) as i32)
+        {
+            self.buffer.place_cursor(&iter);
+            let view = self.view.clone();
+            glib::idle_add_local_once(move || {
+                view.scroll_to_iter(&mut iter, 0.08, true, 0.0, 0.08);
+            });
+        }
+
+        if sync_from_editor {
+            self.refresh_preview();
+            self.sync_preview_scroll_now();
+            self.update_status();
+        } else {
             self.schedule_preview();
         }
+
+        // Offene Suche auf den neuen Modus umschalten.
+        if self.search_bar.is_visible() {
+            if !mode.shows_editor() {
+                self.replace_row.set_visible(false);
+                self.search_settings.set_search_text(Some(""));
+            } else {
+                self.preview.search_finish();
+            }
+            self.apply_search_text();
+        }
+
         if mode.shows_editor() {
             self.view.grab_focus();
         } else {
-            self.viewer.widget().grab_focus();
+            self.preview.widget().grab_focus();
         }
     }
 
-    fn set_gpu(self: &Rc<Self>, enabled: bool) {
+    fn set_full_width(&self, full_width: bool) {
+        self.preview.set_full_width(full_width);
+        {
+            let mut settings = self.settings.borrow_mut();
+            settings.full_width = full_width;
+            settings.save();
+        }
+        self.syncing_widgets.set(true);
+        self.width_toggle.set_active(full_width);
+        self.width_switch.borrow().set_active(full_width);
+        self.syncing_widgets.set(false);
+        self.update_status();
+    }
+
+    fn update_chrome(&self) {
+        let modified = self.buffer.is_modified();
+        let name = self.suggested_name();
+        let marker = if modified { " •" } else { "" };
+        let title_str = format!("{name}{marker}");
+        self.window.set_title(Some(&title_str));
+        self.title.set_text(&title_str);
+
+        let full_path = self.path.borrow().as_ref().map(|p| p.display().to_string());
+        self.title.set_tooltip_text(full_path.as_deref());
+
+        let mode = self.mode.get();
+        let fullscreen = self.window.is_fullscreen();
+
+        // Im reinen Lesemodus ohne ungespeicherte Änderungen bleibt „Speichern" dezent ausgeblendet.
+        self.save_box.set_visible(mode.shows_editor() || modified);
+        self.width_toggle.set_visible(mode.shows_preview());
+        self.unfullscreen_button.set_visible(fullscreen);
+        self.statusbar.set_visible(!fullscreen);
+    }
+
+    // ------------------------------------------------------- Gliederung (TOC)
+
+    fn refresh_toc_popover(self: &Rc<Self>) {
+        while let Some(child) = self.toc_list.first_child() {
+            self.toc_list.remove(&child);
+        }
+
+        let heading_label = gtk::Label::new(Some("Gliederung"));
+        heading_label.add_css_class("popover-heading");
+        heading_label.set_xalign(0.0);
+        self.toc_list.append(&heading_label);
+
+        for item in self.preview.headings().into_iter().filter(|h| h.level <= 4) {
+            let label = gtk::Label::new(Some(&item.title));
+            label.set_xalign(0.0);
+            label.set_ellipsize(pango::EllipsizeMode::End);
+            label.set_max_width_chars(46);
+
+            let button = gtk::Button::builder()
+                .child(&label)
+                .has_frame(false)
+                .build();
+            button.add_css_class("toc-row");
+            button.add_css_class(match item.level {
+                1 => "toc-h1",
+                2 => "toc-h2",
+                3 => "toc-h3",
+                _ => "toc-h4",
+            });
+
+            let s = self.clone();
+            let popover = self.toc_popover.clone();
+            button.connect_clicked(move |_| {
+                popover.popdown();
+                s.jump_to_heading(&item.id, item.line);
+            });
+            self.toc_list.append(&button);
+        }
+    }
+
+    fn jump_to_heading(&self, id: &str, line: usize) {
+        // Editor-Cursor auf die Überschrift setzen, damit ein Moduswechsel exakt dort landet.
+        let zero_based = line.saturating_sub(1) as i32;
+        if let Some(mut iter) = self.buffer.iter_at_line(zero_based) {
+            self.buffer.place_cursor(&iter);
+            if self.mode.get().shows_editor() {
+                self.view.scroll_to_iter(&mut iter, 0.12, false, 0.0, 0.0);
+            }
+        }
+        if self.mode.get().shows_preview() {
+            self.preview.scroll_to_heading(id);
+        }
+    }
+
+    // ------------------------------------------------------------- Theme & GPU
+
+    fn set_gpu(&self, enabled: bool) {
         {
             let mut settings = self.settings.borrow_mut();
             settings.gpu = enabled;
             settings.save();
         }
-        self.viewer.set_gpu(enabled);
-        if std::env::var_os("MARKDOWN_EASY_DEBUG").is_some() {
-            eprintln!(
-                "[gpu] Beschleunigung {}",
-                if enabled {
-                    "an"
-                } else {
-                    "aus (GTK-Renderer erst nach Neustart)"
-                }
-            );
-        }
+        self.preview.set_gpu(enabled);
     }
 
     fn set_theme_mode(self: &Rc<Self>, mode: ThemeMode) {
         self.theme_mode.set(mode);
+        self.syncing_widgets.set(true);
         for (index, button) in self.theme_buttons.borrow().iter().enumerate() {
             button.set_active(ThemeMode::ALL[index] == mode);
         }
-        if let Some(action) = self
-            .window
-            .lookup_action("theme-mode")
-            .and_then(|action| action.downcast::<gio::SimpleAction>().ok())
-        {
-            action.set_state(&mode.as_str().to_variant());
-        }
+        self.syncing_widgets.set(false);
+
         {
             let mut settings = self.settings.borrow_mut();
             settings.theme = mode;
@@ -733,14 +867,11 @@ impl Editor {
         self.verify_gtk_theme();
     }
 
-    /// Theme-Name und Prefer-Dark so setzen, wie es der Modus verlangt.
-    /// Nur bei echten Änderungen, damit der Theme-Watcher nicht oszilliert.
     fn apply_gtk_theme(&self, mode: ThemeMode) {
         let Some(settings) = gtk::Settings::default() else {
             return;
         };
         let original = self.original_theme_name.borrow().clone();
-
         set_theme_name(&settings, original.as_deref());
         match mode {
             ThemeMode::System => set_prefer_dark(&settings, self.original_prefer_dark.get()),
@@ -749,9 +880,6 @@ impl Editor {
         }
     }
 
-    /// Prüfen, ob der Wunsch wirklich erreicht wurde: viele Themes haben keine
-    /// zweite Variante (RavelOS-HUD-Phosphor ist auch ohne Prefer-Dark dunkel).
-    /// Läuft im Idle, weil GTK den Stil erst dann neu auflöst.
     fn verify_gtk_theme(self: &Rc<Self>) {
         let s = self.clone();
         glib::idle_add_local_once(move || {
@@ -769,7 +897,6 @@ impl Editor {
         });
     }
 
-    /// Syntax-Schema und Vorschau-Palette an den (ggf. erzwungenen) Modus anpassen.
     fn refresh_scheme(&self) {
         let dark = match self.theme_mode.get() {
             ThemeMode::System => theme::dark_for(&self.view),
@@ -783,86 +910,76 @@ impl Editor {
         let mut foreground = None;
         if let Some(scheme) = manager.scheme(scheme_id) {
             self.buffer.set_style_scheme(Some(&scheme));
-            // Basis-Palette des Schemas: die Vorschau übernimmt sie, damit
-            // beide Spalten identisch aussehen (kein sichtbarer Bruch).
             if let Some(style) = scheme.style("text") {
-                background = style.background().map(|color| color.to_string());
-                foreground = style.foreground().map(|color| color.to_string());
+                background = style.background().map(|c| c.to_string());
+                foreground = style.foreground().map(|c| c.to_string());
             }
         }
-        self.viewer
+        self.preview
             .set_theme(dark, background.as_deref(), foreground.as_deref());
-
-        if std::env::var_os("MARKDOWN_EASY_DEBUG").is_some() {
-            eprintln!(
-                "[theme] mode={:?} dark={dark} scheme={scheme_id} bg={background:?} fg={foreground:?}",
-                self.theme_mode.get()
-            );
-        }
     }
 
-    /// Welche Backends laufen? Nur mit MARKDOWN_EASY_DEBUG=1.
     fn log_backends(&self) {
         if std::env::var_os("MARKDOWN_EASY_DEBUG").is_none() {
             return;
         }
-        let display = gtk::gdk::Display::default();
-        let backend = display
-            .as_ref()
-            .map(|display| display.name().to_string())
+        let backend = gtk::gdk::Display::default()
+            .map(|d| d.name().to_string())
             .unwrap_or_default();
         let renderer = self
             .window
             .native()
-            .and_then(|native| native.renderer())
-            .map(|renderer| renderer.type_().name().to_string())
+            .and_then(|n| n.renderer())
+            .map(|r| r.type_().name().to_string())
             .unwrap_or_else(|| "unbekannt".to_string());
         eprintln!(
-            "[gpu] Display={backend} GSK-Renderer={renderer} Vorschau={}",
-            if self.viewer.is_web() {
-                "WebKit"
-            } else {
-                "nativ"
-            }
+            "[gpu] Display={backend} GSK-Renderer={renderer} WebViewInitialisiert={}",
+            self.preview.is_initialized()
         );
     }
 
-    /// Grober, aber billiger Scroll-Gleichlauf: Anteil statt Zeilennummer.
+    // --------------------------------------------------- Scroll, Zoom & Drop
+
+    /// Zeilengenauer Scroll-Gleichlauf anhand der obersten sichtbaren Quelltextzeile.
     fn wire_scroll_sync(self: &Rc<Self>) {
         let s = self.clone();
         let editor_adj = self.editor_scroller.vadjustment();
-        editor_adj.connect_value_changed(move |adj| {
-            if !s.preview_scroller.is_visible() {
-                return;
+        editor_adj.connect_value_changed(move |_| {
+            if s.preview_scroller.is_visible() && s.editor_scroller.is_visible() {
+                s.sync_preview_scroll_now();
             }
-            let span = (adj.upper() - adj.page_size()).max(0.0);
-            if span <= 0.0 {
-                return;
-            }
-            let fraction = ((adj.value() - adj.lower()) / span).clamp(0.0, 1.0);
-
-            if s.viewer.is_web() {
-                s.viewer.scroll_fraction(fraction);
-                return;
-            }
-            let preview_adj = s.preview_scroller.vadjustment();
-            let preview_span = (preview_adj.upper() - preview_adj.page_size()).max(0.0);
-            preview_adj.set_value(preview_adj.lower() + fraction * preview_span);
         });
+    }
+
+    fn sync_preview_scroll_now(&self) {
+        let adj = self.editor_scroller.vadjustment();
+        let span = (adj.upper() - adj.page_size()).max(0.0);
+        let fraction = if span > 0.0 {
+            ((adj.value() - adj.lower()) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let vis = self.view.visible_rect();
+        let (iter, line_y) = self.view.line_at_y(vis.y());
+        let (_, line_h) = self.view.line_yrange(&iter);
+        let sub = if line_h > 0 {
+            ((vis.y() - line_y) as f64 / line_h as f64).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let exact_line = iter.line() as f64 + 1.0 + sub;
+        self.preview.scroll_to_line(exact_line, fraction);
     }
 
     fn wire_zoom_wheel(self: &Rc<Self>, widget: &impl IsA<gtk::Widget>) {
         let controller = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        controller.set_propagation_phase(gtk::PropagationPhase::Capture);
         let s = self.clone();
-        controller.connect_scroll(move |controller, _dx, dy| {
-            let control = controller
-                .current_event()
-                .map(|event| {
-                    event
-                        .modifier_state()
-                        .contains(gdk::ModifierType::CONTROL_MASK)
-                })
-                .unwrap_or(false);
+        controller.connect_scroll(move |ctl, _dx, dy| {
+            let control = ctl.current_event().is_some_and(|ev| {
+                ev.modifier_state()
+                    .contains(gdk::ModifierType::CONTROL_MASK)
+            });
             if !control {
                 return glib::Propagation::Proceed;
             }
@@ -881,29 +998,80 @@ impl Editor {
         widget.as_ref().add_controller(controller);
     }
 
+    fn wire_drag_and_drop(self: &Rc<Self>) {
+        let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
+        let s = self.clone();
+        drop.connect_drop(move |_, value, _, _| {
+            let Ok(list) = value.get::<gdk::FileList>() else {
+                return false;
+            };
+            let Some(path) = list.files().into_iter().find_map(|f| f.path()) else {
+                return false;
+            };
+            s.confirm_unsaved_then(move |w| w.load_path(path));
+            true
+        });
+        self.window.add_controller(drop);
+    }
+
     fn wire_close(self: &Rc<Self>) {
         let s = self.clone();
         self.window.connect_close_request(move |_| {
             if !s.closing.get() && s.buffer.is_modified() {
-                let s2 = s.clone();
-                confirm(
-                    &s.window,
-                    "Nicht gespeicherte Änderungen",
-                    "Das Dokument enthält ungespeicherte Änderungen.",
-                    "Verwerfen",
-                    move || {
-                        s2.closing.set(true);
-                        s2.window.close();
-                    },
-                );
+                s.confirm_unsaved_then(|w| {
+                    w.closing.set(true);
+                    w.window.close();
+                });
                 return glib::Propagation::Stop;
             }
+            s.watcher.clear();
             s.persist();
             glib::Propagation::Proceed
         });
     }
 
-    // ----------------------------------------------------------- Dokumente
+    // ------------------------------------------------------------- Dokumente
+
+    /// Fragt bei ungespeicherten Änderungen mit „Abbrechen / Verwerfen / Speichern" nach.
+    fn confirm_unsaved_then(self: &Rc<Self>, next: impl FnOnce(&Rc<Self>) + 'static) {
+        if !self.buffer.is_modified() {
+            next(self);
+            return;
+        }
+
+        let dialog = gtk::AlertDialog::builder()
+            .message("Nicht gespeicherte Änderungen")
+            .detail(format!(
+                "Möchten Sie die Änderungen in „{}“ vor dem Fortfahren speichern?",
+                self.suggested_name()
+            ))
+            .modal(true)
+            .build();
+        dialog.set_buttons(&["Abbrechen", "Verwerfen", "Speichern"]);
+        dialog.set_cancel_button(0);
+        dialog.set_default_button(2);
+
+        let s = self.clone();
+        let next = RefCell::new(Some(next));
+        dialog.choose(
+            Some(&self.window),
+            gio::Cancellable::NONE,
+            move |res| match res {
+                Ok(1) => {
+                    if let Some(cb) = next.borrow_mut().take() {
+                        cb(&s);
+                    }
+                }
+                Ok(2) => {
+                    if let Some(cb) = next.borrow_mut().take() {
+                        let s2 = s.clone();
+                        s.save(false, Some(Box::new(move || cb(&s2))));
+                    }
+                }
+                _ => {}
+            },
+        );
+    }
 
     fn open_dialog(self: &Rc<Self>) {
         let dialog = gtk::FileDialog::builder()
@@ -913,7 +1081,7 @@ impl Editor {
         let filters = gio::ListStore::new::<gtk::FileFilter>();
         let markdown = gtk::FileFilter::new();
         markdown.set_name(Some("Markdown & Text"));
-        for pattern in ["*.md", "*.markdown", "*.mdown", "*.txt"] {
+        for pattern in SUPPORTED_PATTERNS {
             markdown.add_pattern(pattern);
         }
         filters.append(&markdown);
@@ -930,10 +1098,10 @@ impl Editor {
         dialog.open(Some(&self.window), gio::Cancellable::NONE, move |result| {
             if let Ok(file) = result {
                 match file.path() {
-                    Some(path) => s.load_path(path),
+                    Some(path) => s.confirm_unsaved_then(move |w| w.load_path(path)),
                     None => s.show_error(
                         "Nicht unterstützt",
-                        "Nur lokale Dateien werden unterstützt.",
+                        "Nur lokale Dateipfade werden unterstützt.",
                     ),
                 }
             }
@@ -943,34 +1111,60 @@ impl Editor {
     fn load_path(self: &Rc<Self>, path: PathBuf) {
         let target = path.clone();
         let s = self.clone();
-        off_thread(
-            move || {
-                std::fs::read(&target).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-            },
-            move |result| match result {
-                Ok(text) => {
-                    s.set_text(&text);
-                    s.viewer.set_base_uri(base_uri(&path));
-                    mark_recent(&path);
-                    s.doc.borrow_mut().path = Some(path.clone());
-                    s.update_title();
-                    s.update_status();
-                }
-                Err(error) => s.show_error(
-                    &format!("Konnte {} nicht öffnen", path.display()),
-                    &error.to_string(),
-                ),
-            },
-        );
+        read_file_async(target, move |result| match result {
+            Ok(text) => {
+                s.set_text(&text, true);
+                s.preview.set_base_uri(base_uri(&path));
+                mark_recent(&path);
+                *s.path.borrow_mut() = Some(path.clone());
+                s.install_watcher(&path);
+                s.update_chrome();
+                s.update_status();
+            }
+            Err(error) => s.show_error(
+                &format!("Konnte {} nicht öffnen", path.display()),
+                &error.to_string(),
+            ),
+        });
     }
 
-    fn set_text(&self, text: &str) {
+    fn install_watcher(self: &Rc<Self>, path: &std::path::Path) {
+        let weak = Rc::downgrade(self);
+        self.watcher.watch(path, move |changed_path| {
+            let Some(s) = weak.upgrade() else {
+                return;
+            };
+            // Eigene ungespeicherte Änderungen niemals stillschweigend überschreiben.
+            if s.buffer.is_modified() {
+                s.flash_status("Datei wurde extern geändert (lokale Änderungen behalten)");
+                return;
+            }
+            let s2 = s.clone();
+            read_file_async(changed_path, move |res| {
+                if let Ok(disk_text) = res
+                    && !s2.buffer.is_modified()
+                    && disk_text != s2.current_text()
+                {
+                    s2.set_text(&disk_text, false);
+                    s2.flash_status("Automatisch aktualisiert");
+                }
+            });
+        });
+    }
+
+    fn set_text(&self, text: &str, reset_cursor: bool) {
+        let saved_offset = self.buffer.iter_at_mark(&self.buffer.get_insert()).offset();
         self.buffer.set_text(text);
         self.buffer.set_modified(false);
-        // Undo-Stack des alten Dokuments verwerfen, sonst hält er den Speicher.
         self.buffer.set_enable_undo(false);
         self.buffer.set_enable_undo(true);
-        self.buffer.place_cursor(&self.buffer.start_iter());
+        if reset_cursor {
+            self.buffer.place_cursor(&self.buffer.start_iter());
+        } else {
+            let clamped = saved_offset.min(self.buffer.char_count());
+            let iter = self.buffer.iter_at_offset(clamped);
+            self.buffer.place_cursor(&iter);
+        }
     }
 
     fn current_text(&self) -> String {
@@ -980,32 +1174,23 @@ impl Editor {
     }
 
     fn new_document(self: &Rc<Self>) {
-        if self.buffer.is_modified() {
-            let s = self.clone();
-            confirm(
-                &self.window,
-                "Nicht gespeicherte Änderungen",
-                "Neues Dokument beginnen und Änderungen verwerfen?",
-                "Verwerfen",
-                move || s.reset(),
-            );
-        } else {
-            self.reset();
-        }
+        self.confirm_unsaved_then(|s| s.reset());
     }
 
     fn reset(self: &Rc<Self>) {
-        self.set_text("");
-        self.doc.borrow_mut().path = None;
-        self.update_title();
-        self.update_status();
+        self.watcher.clear();
+        self.set_text("", true);
+        *self.path.borrow_mut() = None;
+        self.preview.set_base_uri(None);
         self.set_view_mode(ViewMode::Editor, false);
+        self.update_chrome();
+        self.update_status();
     }
 
-    fn save(self: &Rc<Self>, save_as: bool) {
-        let existing = self.doc.borrow().path.clone();
+    fn save(self: &Rc<Self>, save_as: bool, after_save: Option<Box<dyn FnOnce()>>) {
+        let existing = self.path.borrow().clone();
         match (existing, save_as) {
-            (Some(path), false) => self.write_to(path),
+            (Some(path), false) => self.write_to(path, after_save),
             _ => {
                 let dialog = gtk::FileDialog::builder()
                     .title("Speichern unter")
@@ -1013,13 +1198,14 @@ impl Editor {
                     .build();
 
                 let s = self.clone();
+                let after = RefCell::new(after_save);
                 dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
                     if let Ok(file) = result {
                         match file.path() {
-                            Some(path) => s.write_to(path),
+                            Some(path) => s.write_to(path, after.borrow_mut().take()),
                             None => s.show_error(
                                 "Nicht unterstützt",
-                                "Nur lokale Dateien werden unterstützt.",
+                                "Nur lokale Dateipfade werden unterstützt.",
                             ),
                         }
                     }
@@ -1028,43 +1214,41 @@ impl Editor {
         }
     }
 
-    fn write_to(self: &Rc<Self>, path: PathBuf) {
+    fn write_to(self: &Rc<Self>, path: PathBuf, after_save: Option<Box<dyn FnOnce()>>) {
         let data = self.current_text().into_bytes();
         let target = path.clone();
         let s = self.clone();
-        off_thread(
-            move || write_atomic(&target, &data),
-            move |result| match result {
-                Ok(()) => {
-                    s.viewer.set_base_uri(base_uri(&path));
-                    mark_recent(&path);
-                    s.doc.borrow_mut().path = Some(path.clone());
-                    s.buffer.set_modified(false);
-                    s.update_title();
-                    s.update_status();
+        write_file_async(target, data, move |result| match result {
+            Ok(()) => {
+                s.preview.set_base_uri(base_uri(&path));
+                mark_recent(&path);
+                *s.path.borrow_mut() = Some(path.clone());
+                s.install_watcher(&path);
+                s.buffer.set_modified(false);
+                s.update_chrome();
+                s.update_status();
+                if let Some(done) = after_save {
+                    done();
                 }
-                Err(error) => s.show_error(
-                    &format!("Speichern fehlgeschlagen: {}", path.display()),
-                    &error.to_string(),
-                ),
-            },
-        );
+            }
+            Err(error) => s.show_error(
+                &format!("Speichern fehlgeschlagen: {}", path.display()),
+                &error.to_string(),
+            ),
+        });
     }
 
     fn suggested_name(&self) -> String {
-        self.doc
+        self.path
             .borrow()
-            .path
             .as_ref()
-            .and_then(|path| path.file_name())
-            .map(|name| name.to_string_lossy().to_string())
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "Unbenannt.md".to_string())
     }
 
     // ------------------------------------------------------------- Vorschau
 
-    /// Koaleszierend statt debounced: eine Renderschleife pro Frame, aber
-    /// maximale Latenz von 16 ms statt "erst wenn man aufhört zu tippen".
     fn schedule_preview(self: &Rc<Self>) {
         if self.preview_pending.replace(true) {
             return;
@@ -1072,35 +1256,56 @@ impl Editor {
         let s = self.clone();
         glib::timeout_add_local_once(Duration::from_millis(16), move || {
             s.preview_pending.set(false);
-            // Erst rendern (baut ggf. das Backend), dann den Status aktualisieren –
-            // sonst steht dort noch der Zustand vor dem Aufbau.
             s.refresh_preview();
             s.update_status();
         });
     }
 
+    fn refresh_preview(&self) {
+        let chars = self.buffer.char_count() as usize;
+        if chars > PREVIEW_LIMIT_CHARS {
+            self.toc_button.set_visible(false);
+            if self.preview_scroller.is_visible() {
+                self.preview.set_notice(
+                    "Vorschau für sehr große Dokumente deaktiviert (über 3 Mio. Zeichen).",
+                );
+            }
+            return;
+        }
+
+        let text = self.current_text();
+        if self.preview_scroller.is_visible() {
+            self.preview.set_markdown(&text);
+        } else {
+            self.preview.update_headings_only(&text);
+        }
+        let has_headings = !self.preview.headings().is_empty();
+        self.toc_button.set_visible(has_headings);
+    }
+
     // ----------------------------------------------------- Suchen & Ersetzen
 
     fn show_search(self: &Rc<Self>, with_replace: bool) {
-        // Im reinen Ansichtsmodus gibt es keinen Quelltext zum Durchsuchen.
-        if !self.mode.get().shows_editor() {
+        // Ersetzen verändert den Quelltext -> bei Bedarf geteilte Ansicht öffnen.
+        if with_replace && !self.mode.get().shows_editor() {
             self.set_view_mode(ViewMode::Split, false);
         }
+
         self.search_bar.set_visible(true);
-        self.replace_row.set_visible(with_replace);
-        if !self.search_toggle.is_active() {
-            self.search_toggle.set_active(true);
-        }
+        self.replace_row
+            .set_visible(with_replace && self.mode.get().shows_editor());
+        self.syncing_widgets.set(true);
+        self.search_toggle.set_active(true);
+        self.syncing_widgets.set(false);
         self.search_entry.grab_focus();
 
-        if self.search_entry.text().is_empty() {
-            // Markierung als Suchbegriff übernehmen, wenn sie einzeilig ist.
+        if self.search_entry.text().is_empty() && self.mode.get().shows_editor() {
             let selection = self
                 .buffer
                 .selection_bounds()
                 .map(|(start, end)| self.buffer.text(&start, &end, true).to_string());
-            if let Some(selection) = selection.filter(|value| !value.contains('\n')) {
-                self.search_entry.set_text(&selection);
+            if let Some(sel) = selection.filter(|s| !s.is_empty() && !s.contains('\n')) {
+                self.search_entry.set_text(&sel);
             }
         }
         self.apply_search_text();
@@ -1108,70 +1313,107 @@ impl Editor {
 
     fn hide_search(&self) {
         self.search_bar.set_visible(false);
-        if self.search_toggle.is_active() {
-            self.search_toggle.set_active(false);
-        }
+        self.syncing_widgets.set(true);
+        self.search_toggle.set_active(false);
+        self.syncing_widgets.set(false);
         self.search_settings.set_search_text(Some(""));
+        self.preview.search_finish();
         self.match_label.set_text("");
-        self.view.grab_focus();
+
+        if self.mode.get().shows_editor() {
+            self.view.grab_focus();
+        } else {
+            self.preview.widget().grab_focus();
+        }
     }
 
     fn apply_search_text(&self) {
-        let text = self.search_entry.text().to_string();
-        self.search_settings.set_search_text(Some(text.as_str()));
-        self.update_match_label();
-        if !text.is_empty() {
-            self.find_step(true);
+        let query = self.search_entry.text().to_string();
+        if self.mode.get().shows_editor() {
+            self.search_settings.set_search_text(Some(query.as_str()));
+            self.update_editor_match_label();
+            if !query.is_empty() {
+                self.find_step(true);
+            }
+        } else {
+            self.preview.search(&query, self.case_toggle.is_active());
         }
     }
 
-    fn update_match_label(&self) {
-        let text = self
+    fn update_editor_match_label(&self) {
+        let query = self
             .search_settings
             .search_text()
-            .map(|value| value.to_string())
+            .map(|s| s.to_string())
             .unwrap_or_default();
-        let label = if text.is_empty() {
-            String::new()
+        if query.is_empty() {
+            self.set_match_count_text(None);
         } else {
-            match self.search_context.occurrences_count() {
-                count if count < 0 => String::new(),
-                0 => "keine Treffer".to_string(),
-                1 => "1 Treffer".to_string(),
-                count => format!("{count} Treffer"),
-            }
+            let count = self.search_context.occurrences_count();
+            self.set_match_count_text((count >= 0).then_some(count));
+        }
+    }
+
+    fn set_match_count_text(&self, count: Option<i32>) {
+        let label = match count {
+            None => String::new(),
+            Some(0) => "keine Treffer".to_string(),
+            Some(1) => "1 Treffer".to_string(),
+            Some(n) => format!("{n} Treffer"),
         };
         self.match_label.set_text(&label);
     }
 
     fn find_step(&self, forward: bool) {
-        let text = self
-            .search_settings
-            .search_text()
-            .map(|value| value.to_string())
-            .unwrap_or_default();
-        if text.is_empty() {
+        if !self.mode.get().shows_editor() {
+            if forward {
+                self.preview.search_next();
+            } else {
+                self.preview.search_prev();
+            }
             return;
         }
-        let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
-        let found = if forward {
-            self.search_context.forward(&cursor)
-        } else {
-            self.search_context.backward(&cursor)
+
+        let query = self
+            .search_settings
+            .search_text()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        if query.is_empty() {
+            return;
+        }
+
+        // Vom Ende (vorwärts) bzw. Anfang (rückwärts) der aktuellen Auswahl weitersuchen.
+        let anchor = match self.buffer.selection_bounds() {
+            Some((start, end)) => {
+                if forward {
+                    end
+                } else {
+                    start
+                }
+            }
+            None => self.buffer.iter_at_mark(&self.buffer.get_insert()),
         };
-        if let Some((start, end, _wrapped)) = found {
+
+        let found = if forward {
+            self.search_context.forward(&anchor)
+        } else {
+            self.search_context.backward(&anchor)
+        };
+        if let Some((mut start, end, _wrapped)) = found {
             self.buffer.select_range(&start, &end);
-            let mut start = start;
             self.view.scroll_to_iter(&mut start, 0.15, false, 0.0, 0.0);
         }
     }
 
     fn replace_current(&self) {
-        let Some((start, end)) = self.buffer.selection_bounds() else {
+        if !self.mode.get().shows_editor() {
+            return;
+        }
+        let Some((mut start, mut end)) = self.buffer.selection_bounds() else {
             self.find_step(true);
             return;
         };
-        let (mut start, mut end) = (start, end);
         let replacement = self.replace_entry.text().to_string();
         if self
             .search_context
@@ -1179,12 +1421,22 @@ impl Editor {
             .is_ok()
         {
             self.buffer.select_range(&start, &end);
-            self.update_match_label();
+            self.update_editor_match_label();
             self.find_step(true);
         }
     }
 
-    // ------------------------------------------------------ Zuletzt geöffnet
+    fn replace_all(&self) {
+        if !self.mode.get().shows_editor() {
+            return;
+        }
+        let replacement = self.replace_entry.text().to_string();
+        if self.search_context.replace_all(&replacement).is_ok() {
+            self.update_editor_match_label();
+        }
+    }
+
+    // --------------------------------------------------- Popover & Drei-Punkte-Menü
 
     fn refresh_open_popover(self: &Rc<Self>) {
         while let Some(child) = self.open_list.first_child() {
@@ -1195,8 +1447,8 @@ impl Editor {
             .label("Datei öffnen…")
             .has_frame(false)
             .halign(gtk::Align::Start)
+            .action_name("win.open")
             .build();
-        open_item.set_action_name(Some("win.open"));
         {
             let popover = self.open_popover.clone();
             open_item.connect_clicked(move |_| popover.popdown());
@@ -1211,11 +1463,14 @@ impl Editor {
         self.open_list
             .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let heading = gtk::Label::new(Some("Zuletzt geöffnet"));
-        heading.add_css_class("recents-heading");
+        heading.add_css_class("popover-heading");
         heading.set_xalign(0.0);
         self.open_list.append(&heading);
 
         for (name, path) in recents {
+            if !is_markdown_path(&path) {
+                continue;
+            }
             let button = gtk::Button::builder()
                 .label(&name)
                 .has_frame(false)
@@ -1226,49 +1481,45 @@ impl Editor {
             let popover = self.open_popover.clone();
             button.connect_clicked(move |_| {
                 popover.popdown();
-                s.load_path(path.clone());
+                let target = path.clone();
+                s.confirm_unsaved_then(move |w| w.load_path(target));
             });
             self.open_list.append(&button);
         }
     }
 
-    /// Baut das Drei-Punkte-Menü: Design-Reihe mit Icons, darunter die Aktionen
-    /// (Aufbau wie Apostrophes Popover: Widgets statt Menümodell).
     fn build_menu(self: &Rc<Self>) {
         let list = &self.menu_list;
         while let Some(child) = list.first_child() {
             list.remove(&child);
         }
 
-        // Werkzeugzeile: Zoom-Stepper links, Design-Umschalter rechts
+        // Werkzeugzeile: Zoom links, Design-Umschalter rechts
         let tools = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         tools.add_css_class("menu-tools");
-        tools.set_margin_bottom(8);
+        tools.set_margin_bottom(6);
 
         let stepper = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         stepper.add_css_class("linked");
-        stepper.add_css_class("stepper");
 
         let zoom_out = gtk::Button::builder()
             .label("−")
-            .tooltip_text("Kleiner (Ctrl+-)")
+            .tooltip_text("Verkleinern (Ctrl+-)")
             .width_request(38)
+            .action_name("win.zoom-out")
             .build();
-        zoom_out.set_action_name(Some("win.zoom-out"));
-
         let zoom_button = gtk::Button::builder()
             .label(format!("{} %", self.zoom.percent()))
-            .tooltip_text("Zoom zurücksetzen (Ctrl+0)")
+            .tooltip_text("Zoom auf 100 % zurücksetzen (Ctrl+0)")
             .width_request(66)
+            .action_name("win.zoom-reset")
             .build();
-        zoom_button.set_action_name(Some("win.zoom-reset"));
-
         let zoom_in = gtk::Button::builder()
             .label("+")
-            .tooltip_text("Größer (Ctrl++)")
+            .tooltip_text("Vergrößern (Ctrl++)")
             .width_request(38)
+            .action_name("win.zoom-in")
             .build();
-        zoom_in.set_action_name(Some("win.zoom-in"));
 
         stepper.append(&zoom_out);
         stepper.append(&zoom_button);
@@ -1280,6 +1531,7 @@ impl Editor {
         theme_row.add_css_class("linked");
         theme_row.set_halign(gtk::Align::End);
         theme_row.set_hexpand(true);
+
         let mut theme_buttons: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
         for mode in ThemeMode::ALL {
             let button = gtk::ToggleButton::builder()
@@ -1292,8 +1544,8 @@ impl Editor {
                 button.set_group(Some(first));
             }
             let s = self.clone();
-            button.connect_toggled(move |button| {
-                if button.is_active() && s.theme_mode.get() != mode {
+            button.connect_toggled(move |btn| {
+                if !s.syncing_widgets.get() && btn.is_active() && s.theme_mode.get() != mode {
                     s.set_theme_mode(mode);
                 }
             });
@@ -1304,29 +1556,43 @@ impl Editor {
         *self.theme_buttons.borrow_mut() = theme_buttons;
         list.append(&tools);
 
-        // Darstellung: Schalter rechts, Label links (ohne Überschrift)
-        let gpu_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        gpu_row.set_margin_start(4);
-        gpu_row.set_margin_end(4);
-
-        let gpu_label = gtk::Label::new(Some("GPU-Beschleunigung"));
-        gpu_label.set_xalign(0.0);
-        gpu_label.set_hexpand(true);
-        gpu_label.set_tooltip_text(Some(
-            "WebKit sofort wirksam, GTK-Renderer nach dem Neustart",
-        ));
-        let gpu_switch = gtk::Switch::builder()
-            .active(self.settings.borrow().gpu)
+        // Schnellschalter: Volle Seitenbreite & GPU
+        let width_switch = gtk::Switch::builder()
+            .active(self.preview.is_full_width())
             .valign(gtk::Align::Center)
-            .tooltip_text("WebKit sofort wirksam, GTK-Renderer nach dem Neustart")
+            .tooltip_text(
+                "Nutzt die gesamte Fenster-/Vollbildbreite z. B. für breite Tabellen (F8)",
+            )
             .build();
         {
             let s = self.clone();
-            gpu_switch.connect_active_notify(move |switch| s.set_gpu(switch.is_active()));
+            width_switch.connect_active_notify(move |sw| {
+                if !s.syncing_widgets.get() {
+                    s.set_full_width(sw.is_active());
+                }
+            });
         }
-        gpu_row.append(&gpu_label);
-        gpu_row.append(&gpu_switch);
-        list.append(&gpu_row);
+        list.append(&switch_row(
+            "Volle Seitenbreite",
+            "Ideal für große Tabellen im Vollbild (F8)",
+            &width_switch,
+        ));
+        *self.width_switch.borrow_mut() = width_switch;
+
+        let gpu_switch = gtk::Switch::builder()
+            .active(self.settings.borrow().gpu)
+            .valign(gtk::Align::Center)
+            .tooltip_text("WebKit sofort wirksam, GTK-Renderer nach Neustart")
+            .build();
+        {
+            let s = self.clone();
+            gpu_switch.connect_active_notify(move |sw| s.set_gpu(sw.is_active()));
+        }
+        list.append(&switch_row(
+            "GPU-Beschleunigung",
+            "WebKit sofort wirksam, GTK-Renderer nach Neustart",
+            &gpu_switch,
+        ));
 
         let groups: [&[(&str, &str, &str)]; 3] = [
             &[
@@ -1334,13 +1600,15 @@ impl Editor {
                 ("Öffnen…", "Ctrl+O", "open"),
                 ("Speichern", "Ctrl+S", "save"),
                 ("Speichern unter…", "Ctrl+Shift+S", "save-as"),
+                ("Drucken / PDF…", "Ctrl+P", "print"),
             ],
             &[
+                ("Gliederung", "F7", "toc"),
                 ("Suchen…", "Ctrl+F", "find"),
                 ("Ersetzen…", "Ctrl+H", "find-replace"),
             ],
             &[
-                ("Vollbild", "F11", "toggle-focus"),
+                ("Vollbild", "F11", "toggle-fullscreen"),
                 ("Beenden", "Ctrl+Q", "quit"),
             ],
         ];
@@ -1348,22 +1616,21 @@ impl Editor {
         for group in groups {
             list.append(&menu_separator());
             for (label, accel, action) in group {
-                list.append(&self.menu_entry(label, Some(accel), action));
+                list.append(&self.menu_entry(label, accel, action));
             }
         }
     }
 
-    fn menu_entry(self: &Rc<Self>, label: &str, accel: Option<&str>, action: &str) -> gtk::Button {
+    fn menu_entry(self: &Rc<Self>, label: &str, accel: &str, action: &str) -> gtk::Button {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 24);
         let text = gtk::Label::new(Some(label));
         text.set_xalign(0.0);
         text.set_hexpand(true);
         row.append(&text);
-        if let Some(accel) = accel {
-            let hint = gtk::Label::new(Some(accel));
-            hint.add_css_class("menu-accel");
-            row.append(&hint);
-        }
+
+        let hint = gtk::Label::new(Some(accel));
+        hint.add_css_class("menu-accel");
+        row.append(&hint);
 
         let button = gtk::Button::builder().child(&row).has_frame(false).build();
         button.add_css_class("menu-row");
@@ -1373,65 +1640,63 @@ impl Editor {
         let action = action.to_string();
         button.connect_clicked(move |_| {
             popover.popdown();
-            s.activate_action(&action);
+            if let Some(act) = s.window.lookup_action(&action) {
+                act.activate(None);
+            }
         });
         button
     }
 
-    fn activate_action(&self, name: &str) {
-        if let Some(action) = self.window.lookup_action(name) {
-            action.activate(None);
-        }
-    }
+    // ------------------------------------------------------------- Status & Persistenz
 
-    fn refresh_preview(&self) {
-        if !self.preview_scroller.is_visible() {
-            return;
-        }
-        if self.buffer.char_count() as usize > PREVIEW_LIMIT_CHARS {
-            self.viewer
-                .set_notice("Vorschau für sehr große Dokumente deaktiviert (über 3 Mio. Zeichen).");
-            return;
-        }
-        self.viewer.fit_width();
-        self.viewer.set_markdown(&self.current_text());
-    }
-
-    // ---------------------------------------------------------------- Status
-
-    fn after_zoom(self: &Rc<Self>) {
-        self.viewer.set_zoom(self.zoom.percent());
+    fn after_zoom(&self) {
+        self.preview.set_zoom(self.zoom.percent());
         self.update_status();
-        self.settings.borrow_mut().zoom = self.zoom.level();
-        self.settings.borrow_mut().save();
+        let mut settings = self.settings.borrow_mut();
+        settings.zoom = self.zoom.level();
+        settings.save();
     }
 
-    fn update_title(&self) {
-        let modified = self.buffer.is_modified();
-        let name = self.suggested_name();
-        let marker = if modified { " •" } else { "" };
-        self.window.set_title(Some(&format!("{name}{marker}")));
-        self.title.set_text(&format!("{name}{marker}"));
+    fn flash_status(self: &Rc<Self>, message: &str) {
+        *self.status_flash.borrow_mut() = Some(message.to_string());
+        self.update_status();
+        let s = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(2800), move || {
+            *s.status_flash.borrow_mut() = None;
+            s.update_status();
+        });
     }
 
     fn update_status(&self) {
-        let path = self.doc.borrow().path.clone();
-        self.status_path.set_text(
-            &path
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "Neues Dokument".to_string()),
-        );
-
-        let lines = self.buffer.line_count();
-        let chars = self.buffer.char_count();
-        let zoom = self.zoom.percent();
-        let backend = if self.viewer.used_fallback() {
-            "WebKit (großes Dokument)".to_string()
+        let left_text = if let Some(flash) = self.status_flash.borrow().as_ref() {
+            flash.clone()
         } else {
-            self.viewer.backend_name().to_string()
+            self.path
+                .borrow()
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "Neues Dokument".to_string())
+        };
+        self.status_path.set_text(&left_text);
+
+        let stats = DocStats::compute(&self.current_text());
+        let zoom = self.zoom.percent();
+        let read_str = if stats.words == 0 {
+            "0 Wörter".to_string()
+        } else {
+            format!(
+                "{} Wörter · ~{} Min. Lesezeit",
+                stats.words, stats.reading_minutes
+            )
+        };
+        let width_badge = if self.preview.is_full_width() && self.mode.get().shows_preview() {
+            " · Volle Breite"
+        } else {
+            ""
         };
         self.status_stats.set_text(&format!(
-            "{lines} Zeilen · {chars} Zeichen · {zoom} % · {backend}"
+            "{} Zeilen · {read_str} · {zoom} %{width_badge}",
+            stats.lines
         ));
         self.zoom_button.borrow().set_label(&format!("{zoom} %"));
     }
@@ -1451,13 +1716,15 @@ impl Editor {
         settings.zoom = self.zoom.level();
         settings.view = self.mode.get();
         settings.theme = self.theme_mode.get();
-        settings.width = self.window.width().max(480);
-        settings.height = self.window.height().max(360);
-        // Trennposition nur übernehmen, wenn sie gerade sichtbar ist.
+        settings.full_width = self.preview.is_full_width();
+        if !self.window.is_fullscreen() && !self.window.is_maximized() {
+            settings.width = self.window.width().max(480);
+            settings.height = self.window.height().max(360);
+        }
         if self.mode.get() == ViewMode::Split {
-            settings.paned = self.paned.position().max(160);
+            settings.paned = self.paned.position().max(180);
         } else {
-            settings.paned = self.saved_paned.get().max(160);
+            settings.paned = self.saved_paned.get().max(180);
         }
         settings.save();
     }
@@ -1465,43 +1732,16 @@ impl Editor {
 
 // ------------------------------------------------------------- Hilfsfunktionen
 
-/// Zuletzt geöffnete Markdown-Dateien aus dem systemweiten Recent-Manager.
-fn recent_files(limit: usize) -> Vec<(String, PathBuf)> {
-    let manager = gtk::RecentManager::default();
-    manager
-        .items()
-        .into_iter()
-        .filter(|info| info.exists())
-        .filter(|info| {
-            let uri = info.uri().to_lowercase();
-            [".md", ".markdown", ".mdown", ".txt"]
-                .iter()
-                .any(|extension| uri.ends_with(extension))
-        })
-        .filter_map(|info| {
-            let file = gio::File::for_uri(&info.uri());
-            let path = file.path()?;
-            Some((info.display_name().to_string(), path))
-        })
-        .take(limit)
-        .collect()
-}
-
-/// Basis-URI für relative Bilder: das Verzeichnis der Datei.
-fn base_uri(path: &Path) -> Option<String> {
-    let directory = path.parent()?;
-    let uri = gio::File::for_path(directory).uri().to_string();
-    Some(if uri.ends_with('/') {
-        uri
-    } else {
-        format!("{uri}/")
-    })
-}
-
-fn mark_recent(path: &Path) {
-    let file = gio::File::for_path(path);
-    let uri = file.uri();
-    gtk::RecentManager::default().add_item(uri.as_str());
+fn switch_row(label_text: &str, tooltip: &str, switch: &gtk::Switch) -> gtk::Box {
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.add_css_class("menu-switch-row");
+    let label = gtk::Label::new(Some(label_text));
+    label.set_xalign(0.0);
+    label.set_hexpand(true);
+    label.set_tooltip_text(Some(tooltip));
+    row.append(&label);
+    row.append(switch);
+    row
 }
 
 fn menu_separator() -> gtk::Separator {
@@ -1517,14 +1757,12 @@ fn set_prefer_dark(settings: &gtk::Settings, dark: bool) {
 }
 
 fn set_theme_name(settings: &gtk::Settings, name: Option<&str>) {
-    let current = settings.gtk_theme_name().map(|value| value.to_string());
+    let current = settings.gtk_theme_name().map(|v| v.to_string());
     if current.as_deref() != name {
         settings.set_gtk_theme_name(name);
     }
 }
 
-/// Rückfall-Theme, wenn das System-Theme die gewünschte Variante nicht mitbringt
-/// (z. B. ein Theme, das nur dunkel existiert). Mint-Y bzw. Adwaita sind immer da.
 fn fallback_theme(want_dark: bool) -> Option<&'static str> {
     let candidates: [&'static str; 2] = if want_dark {
         ["Mint-Y-Dark", "Adwaita-dark"]
@@ -1545,87 +1783,4 @@ fn theme_exists(name: &str) -> bool {
     }
     roots.push(PathBuf::from("/usr/share/themes"));
     roots.iter().any(|root| root.join(name).is_dir())
-}
-
-fn confirm(
-    parent: &gtk::ApplicationWindow,
-    message: &str,
-    detail: &str,
-    accept: &str,
-    on_accept: impl FnOnce() + 'static,
-) {
-    let dialog = gtk::AlertDialog::builder()
-        .message(message)
-        .detail(detail)
-        .modal(true)
-        .build();
-    dialog.set_buttons(&["Abbrechen", accept]);
-    dialog.set_cancel_button(0);
-    dialog.set_default_button(1);
-
-    dialog.choose(Some(parent), gio::Cancellable::NONE, move |result| {
-        if let Ok(choice) = result
-            && choice == 1
-        {
-            on_accept();
-        }
-    });
-}
-
-/// Führt blockierende Datei-I/O in einem Thread aus und liefert das Ergebnis
-/// im Main-Loop zurück. Kein `gio`-Async-Boilerplate, kein UI-Stall.
-fn off_thread<T, W, D>(work: W, done: D)
-where
-    T: Send + 'static,
-    W: FnOnce() -> T + Send + 'static,
-    D: FnOnce(T) + 'static,
-{
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(work());
-    });
-
-    let mut done = Some(done);
-    glib::timeout_add_local(Duration::from_millis(8), move || {
-        match receiver.try_recv() {
-            Ok(value) => {
-                if let Some(callback) = done.take() {
-                    callback(value);
-                }
-                glib::ControlFlow::Break
-            }
-            Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
-            Err(TryRecvError::Disconnected) => glib::ControlFlow::Break,
-        }
-    });
-}
-
-/// Atomar speichern: temporäre Datei im Zielverzeichnis + `rename`.
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    let directory = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_else(|| "dokument.md".to_string());
-    let temporary = directory.join(format!(".{}.tmp.{}", name, std::process::id()));
-
-    {
-        let mut file = std::fs::File::create(&temporary)?;
-        file.write_all(data)?;
-        file.sync_all()?;
-    }
-    if let Ok(metadata) = std::fs::metadata(path) {
-        let _ = std::fs::set_permissions(&temporary, metadata.permissions());
-    }
-    std::fs::rename(&temporary, path)?;
-    if let Ok(handle) = std::fs::File::open(&directory) {
-        let _ = handle.sync_all();
-    }
-    Ok(())
 }
