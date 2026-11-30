@@ -1,5 +1,6 @@
 //! Einstiegspunkt: CLI-Optionen, GApplication-Lifecycle, globale Tastenkürzel.
 
+mod gpu;
 mod io;
 mod markdown;
 mod preview;
@@ -15,7 +16,14 @@ pub const APP_ID: &str = "org.ravel.MarkdownEasy";
 pub const APP_NAME: &str = "Markdown Easy";
 
 fn main() -> glib::ExitCode {
-    for arg in std::env::args().skip(1) {
+    let mut cli_gpu = gpu::CliOverride::Auto;
+    let mut filtered_args = Vec::new();
+    let mut raw_args = std::env::args();
+    if let Some(prog) = raw_args.next() {
+        filtered_args.push(prog);
+    }
+
+    for arg in raw_args {
         match arg.as_str() {
             "--version" | "-V" => {
                 println!("markdown-easy {}", env!("CARGO_PKG_VERSION"));
@@ -25,15 +33,18 @@ fn main() -> glib::ExitCode {
                 print_help();
                 return glib::ExitCode::SUCCESS;
             }
-            _ => {}
+            "--no-gpu" | "--software" => {
+                cli_gpu = gpu::CliOverride::ForceSoftware;
+            }
+            "--gpu" => {
+                cli_gpu = gpu::CliOverride::ForceGpu;
+            }
+            _ => filtered_args.push(arg),
         }
     }
 
     // GPU-Wahl muss vor gtk::init() stehen: GSK liest die Variable beim Start.
-    if !settings::Settings::load().gpu && std::env::var_os("GSK_RENDERER").is_none() {
-        // SAFETY: läuft einthreadig vor dem Start von GTK/GLib.
-        unsafe { std::env::set_var("GSK_RENDERER", "cairo") };
-    }
+    gpu::configure(settings::Settings::load().gpu, cli_gpu);
 
     let app = gtk::Application::builder()
         .application_id(APP_ID)
@@ -59,13 +70,18 @@ fn main() -> glib::ExitCode {
         }
     });
 
-    app.run()
+    app.run_with_args(&filtered_args)
 }
 
 fn print_help() {
     println!(
         "{name} {ver} — schneller, intuitiver Markdown-Reader & Editor\n\n\
-         Aufruf:\n  markdown-easy [DATEI...]\n\n\
+         Aufruf:\n  markdown-easy [OPTIONEN] [DATEI...]\n\n\
+         Optionen:\n  \
+           --no-gpu         Software-Rendering erzwingen (z. B. unter Xephyr/VNC/RDP)\n  \
+           --gpu            GPU-Beschleunigung erzwingen\n  \
+           -V, --version    Programmversion anzeigen\n  \
+           -h, --help       Diese Hilfe anzeigen\n\n\
          Wichtige Kürzel:\n  \
            Ctrl+1 / 2 / 3   Quelltext / Geteilt / Lesemodus (F9 schaltet durch)\n  \
            F8, Ctrl+Shift+W Volle Seitenbreite umschalten (ideal für große Tabellen)\n  \

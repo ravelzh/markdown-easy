@@ -117,7 +117,11 @@ impl AppWindow {
             .build();
 
         // --- Vorschau (verzögerte WebView) -----------------------------------
-        let preview = Preview::new(theme::dark(), settings.full_width, settings.gpu);
+        let preview = Preview::new(
+            theme::dark(),
+            settings.full_width,
+            settings.gpu && crate::gpu::is_active(),
+        );
         let preview_scroller = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vscrollbar_policy(gtk::PolicyType::Never)
@@ -847,7 +851,7 @@ impl AppWindow {
             settings.gpu = enabled;
             settings.save();
         }
-        self.preview.set_gpu(enabled);
+        self.preview.set_gpu(enabled && crate::gpu::is_active());
     }
 
     fn set_theme_mode(self: &Rc<Self>, mode: ThemeMode) {
@@ -933,8 +937,10 @@ impl AppWindow {
             .map(|r| r.type_().name().to_string())
             .unwrap_or_else(|| "unbekannt".to_string());
         eprintln!(
-            "[gpu] Display={backend} GSK-Renderer={renderer} WebViewInitialisiert={}",
-            self.preview.is_initialized()
+            "[gpu] Display={backend} GSK-Renderer={renderer} WebViewInitialisiert={} GpuAktiv={} Fallback={:?}",
+            self.preview.is_initialized(),
+            crate::gpu::is_active(),
+            crate::gpu::fallback_reason()
         );
     }
 
@@ -1579,10 +1585,14 @@ impl AppWindow {
         ));
         *self.width_switch.borrow_mut() = width_switch;
 
+        let gpu_tooltip = match crate::gpu::fallback_reason() {
+            Some(reason) => format!("Automatisch aus: {reason}"),
+            None => "WebKit sofort wirksam, GTK-Renderer nach Neustart".to_string(),
+        };
         let gpu_switch = gtk::Switch::builder()
             .active(self.settings.borrow().gpu)
             .valign(gtk::Align::Center)
-            .tooltip_text("WebKit sofort wirksam, GTK-Renderer nach Neustart")
+            .tooltip_text(&gpu_tooltip)
             .build();
         {
             let s = self.clone();
@@ -1590,9 +1600,21 @@ impl AppWindow {
         }
         list.append(&switch_row(
             "GPU-Beschleunigung",
-            "WebKit sofort wirksam, GTK-Renderer nach Neustart",
+            &gpu_tooltip,
             &gpu_switch,
         ));
+        if let Some(reason) = crate::gpu::fallback_reason() {
+            let note = gtk::Label::new(Some(&format!("Automatisch aus: {reason}")));
+            note.set_xalign(0.0);
+            note.set_wrap(true);
+            note.set_max_width_chars(30);
+            note.add_css_class("dim-label");
+            note.add_css_class("caption");
+            note.set_margin_start(10);
+            note.set_margin_end(10);
+            note.set_margin_bottom(4);
+            list.append(&note);
+        }
 
         let groups: [&[(&str, &str, &str)]; 3] = [
             &[
