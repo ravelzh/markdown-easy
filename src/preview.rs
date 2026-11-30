@@ -532,22 +532,41 @@ fn default_palette(dark: bool) -> (&'static str, &'static str) {
 
 fn shell_html(css: &str, base_uri: &str, full_width: bool) -> String {
     let body_class = if full_width { "full-width" } else { "" };
+    let nonce = generate_csp_nonce();
     SHELL
         .replace("$BASE$", base_uri)
         .replace("$CSS$", css)
         .replace("$BODY_CLASS$", body_class)
+        .replace("$NONCE$", &nonce)
+}
+
+fn generate_csp_nonce() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::BuildHasher;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let marker: u8 = 0;
+    let addr = (&marker as *const u8) as usize;
+    let h1 = RandomState::new().hash_one((nanos, addr));
+    let h2 = RandomState::new().hash_one((addr, nanos));
+    format!("{h1:016x}{h2:016x}")
 }
 
 const SHELL: &str = r#"<!doctype html>
 <html lang="de">
 <head>
 <meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: http: https: data:; style-src 'unsafe-inline'; script-src 'nonce-$NONCE$'; base-uri file:;">
 <base href="$BASE$">
 <style id="style">$CSS$</style>
 </head>
 <body class="$BODY_CLASS$">
 <article id="document"></article>
-<script>
+<script nonce="$NONCE$">
 let prevHtml = [];
 
 window.__patch = function (lines, htmls) {

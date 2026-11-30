@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk::{gdk, gio};
 
-/// Bewusst schlank: das System-Theme (z. B. Mint-Y oder RavelOS-HUD-Phosphor)
+/// Bewusst schlank: das System-Theme (z. B. Mint-Y oder eigene Custom-Themes)
 /// bestimmt Farben, Kontraste und Akzente.
 pub const APP_CSS: &str = r#"
 .statusbar {

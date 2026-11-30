@@ -256,13 +256,17 @@ fn flush_block(
         )
     });
 
-    let mut out = String::new();
-    if has_bare_http {
-        let enriched = autolink_events(std::mem::take(events));
-        html::push_html(&mut out, enriched.into_iter());
+    let sanitized: Vec<Event<'_>> = if has_bare_http {
+        autolink_events(std::mem::take(events))
+            .into_iter()
+            .map(sanitize_event)
+            .collect()
     } else {
-        html::push_html(&mut out, events.drain(..));
-    }
+        events.drain(..).map(sanitize_event).collect()
+    };
+
+    let mut out = String::new();
+    html::push_html(&mut out, sanitized.into_iter());
     let trimmed = out.trim_end();
     if trimmed.is_empty() {
         return;
@@ -589,6 +593,86 @@ fn highlight_code_inner(code: &str, language: &str, dark: bool) -> String {
     body
 }
 
+fn sanitize_event<'a>(event: Event<'a>) -> Event<'a> {
+    match event {
+        Event::Start(Tag::Link {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) if is_unsafe_url(&dest_url) => Event::Start(Tag::Link {
+            link_type,
+            dest_url: CowStr::Borrowed(""),
+            title,
+            id,
+        }),
+        Event::Start(Tag::Image {
+            link_type,
+            dest_url,
+            title,
+            id,
+        }) if is_unsafe_url(&dest_url) => Event::Start(Tag::Image {
+            link_type,
+            dest_url: CowStr::Borrowed(""),
+            title,
+            id,
+        }),
+        Event::Html(raw) | Event::InlineHtml(raw) if is_dangerous_html(&raw) => {
+            Event::Html(CowStr::from(escape_html(&raw)))
+        }
+        other => other,
+    }
+}
+
+fn is_unsafe_url(url: &str) -> bool {
+    let normalized: String = url
+        .chars()
+        .filter(|ch| !ch.is_ascii_whitespace() && !ch.is_ascii_control())
+        .flat_map(|ch| ch.to_lowercase())
+        .collect();
+    normalized.starts_with("javascript:")
+        || normalized.starts_with("vbscript:")
+        || normalized.starts_with("data:text/html")
+}
+
+fn is_dangerous_html(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    const DANGEROUS_TAGS: &[&str] = &[
+        "<script", "</script", "<iframe", "<object", "<embed", "<applet", "<base", "<meta",
+        "<form", "<style", "<link",
+    ];
+    if DANGEROUS_TAGS.iter().any(|tag| lower.contains(tag)) {
+        return true;
+    }
+    if lower.contains("javascript:") || lower.contains("vbscript:") || lower.contains("srcdoc") {
+        return true;
+    }
+    has_inline_event_handler(&lower)
+}
+
+fn has_inline_event_handler(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        let prev_sep = bytes[i].is_ascii_whitespace() || bytes[i] == b'/';
+        if prev_sep && bytes[i + 1] == b'o' && bytes[i + 2] == b'n' {
+            let mut j = i + 3;
+            let has_name = j < bytes.len() && bytes[j].is_ascii_alphabetic();
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if has_name && j < bytes.len() && bytes[j] == b'=' {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
@@ -714,6 +798,31 @@ mod tests {
         let rendered = render(md, false);
         assert_eq!(rendered.headings[0].id, "anker-id");
         assert!(rendered.blocks[0].html.contains("id=\"anker-id\""));
+    }
+
+    #[test]
+    fn sanitizes_dangerous_raw_html_and_event_handlers() {
+        let md = concat!(
+            "<script>alert(1)</script>\n\n",
+            "<img src=x onerror=\"alert(1)\">\n\n",
+            "<iframe src=\"https://evil.example\"></iframe>\n\n",
+            "[click](javascript:alert(1))\n\n",
+            "<details><summary>Info</summary><kbd>F8</kbd></details>\n\n",
+            "<img src=\"pic.png\" alt=\"ok\">\n"
+        );
+        let rendered = render(md, false);
+        let combined: String = rendered.blocks.iter().map(|b| b.html.as_str()).collect();
+
+        assert!(!combined.contains("<script>"));
+        assert!(combined.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(!combined.contains("<img src=x onerror="));
+        assert!(combined.contains("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"));
+        assert!(!combined.contains("<iframe "));
+        assert!(combined.contains("&lt;iframe "));
+        assert!(!combined.contains("javascript:alert(1)"));
+        assert!(combined.contains("<a href=\"\">click</a>"));
+        assert!(combined.contains("<details><summary>Info</summary><kbd>F8</kbd></details>"));
+        assert!(combined.contains("<img src=\"pic.png\" alt=\"ok\">"));
     }
 
     #[test]

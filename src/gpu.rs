@@ -120,8 +120,7 @@ fn detect_software_fallback_reason() -> Option<&'static str> {
         return Some("LIBGL_ALWAYS_SOFTWARE aktiv");
     }
 
-    let wayland_set = std::env::var_os("WAYLAND_DISPLAY")
-        .is_some_and(|v| !v.is_empty());
+    let wayland_set = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     let gdk_x11 = std::env::var_os("GDK_BACKEND")
         .is_some_and(|v| v.to_string_lossy().eq_ignore_ascii_case("x11"));
     if wayland_set && !gdk_x11 {
@@ -157,7 +156,12 @@ fn detect_software_fallback_reason() -> Option<&'static str> {
 
 fn is_truthy_env(key: &str) -> bool {
     std::env::var(key)
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
         .unwrap_or(false)
 }
 
@@ -203,8 +207,14 @@ mod tests {
         assert_eq!(parse_x11_display(":0"), Some(("", "0")));
         assert_eq!(parse_x11_display(":30"), Some(("", "30")));
         assert_eq!(parse_x11_display(":30.0"), Some(("", "30")));
-        assert_eq!(parse_x11_display("localhost:10.0"), Some(("localhost", "10")));
-        assert_eq!(parse_x11_display("192.168.1.5:0"), Some(("192.168.1.5", "0")));
+        assert_eq!(
+            parse_x11_display("localhost:10.0"),
+            Some(("localhost", "10"))
+        );
+        assert_eq!(
+            parse_x11_display("198.51.100.5:0"),
+            Some(("198.51.100.5", "0"))
+        );
         assert_eq!(parse_x11_display(""), None);
         assert_eq!(parse_x11_display(":abc"), None);
     }

@@ -1,5 +1,8 @@
 //! Einstiegspunkt: CLI-Optionen, GApplication-Lifecycle, globale Tastenkürzel.
 
+#![deny(unsafe_code)]
+
+#[allow(unsafe_code)]
 mod gpu;
 mod io;
 mod markdown;

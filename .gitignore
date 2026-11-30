@@ -1,2 +1,6 @@
 /target
 *.tmp.*
+.tmp/
+dist/
+*.deb
+*.deb.sha256

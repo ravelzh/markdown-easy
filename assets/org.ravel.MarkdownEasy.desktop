@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Markdown Easy
+GenericName=Markdown Reader & Editor
+Comment=Schneller, intuitiver Markdown-Reader und Editor
+Exec=@EXEC@ %f
+Icon=accessories-text-editor
+Terminal=false
+Categories=Office;TextEditor;GTK;
+MimeType=text/markdown;text/x-markdown;
+Keywords=markdown;editor;text;notizen;
+StartupNotify=true
+StartupWMClass=markdown-easy

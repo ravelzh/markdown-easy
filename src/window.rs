@@ -1598,11 +1598,7 @@ impl AppWindow {
             let s = self.clone();
             gpu_switch.connect_active_notify(move |sw| s.set_gpu(sw.is_active()));
         }
-        list.append(&switch_row(
-            "GPU-Beschleunigung",
-            &gpu_tooltip,
-            &gpu_switch,
-        ));
+        list.append(&switch_row("GPU-Beschleunigung", &gpu_tooltip, &gpu_switch));
         if let Some(reason) = crate::gpu::fallback_reason() {
             let note = gtk::Label::new(Some(&format!("Automatisch aus: {reason}")));
             note.set_xalign(0.0);
