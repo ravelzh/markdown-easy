@@ -7,15 +7,15 @@ Designed for reading and editing local `.md` files with native speed, low memory
 
 ## Why Markdown Easy?
 
-- **Native & lightweight (no Electron, no `libadwaita`):** Ships as a ~3 MB binary and follows your actual GTK/Cinnamon/Wayland theme instead of forcing Adwaita styling or bundling Chromium.
+- **Native & lightweight (no Electron, no `libadwaita`):** Ships as a ~3.2 MB binary (~1.2 MB `.deb`) and follows your actual GTK, Cinnamon, or Wayland theme instead of forcing Adwaita styling or bundling Chromium.
 - **Lazy preview (`0 MB` WebKit when editing source):** Opening an empty document in source mode never spawns a WebView process; WebKitGTK initializes only when the preview is shown.
-- **Flicker-free incremental patching:** Only modified top-level blocks (`div.md-block`) are swapped in the DOM, keeping vertical and horizontal scroll positions (even inside wide tables) intact while typing. Syntax highlighting uses `syntect` with block hashing.
+- **Flicker-free incremental patching:** Only modified top-level blocks (`div.md-block`) are swapped in the DOM, keeping vertical and horizontal scroll positions (even inside wide tables) intact while typing. Code blocks use `syntect` with block hashing.
 - **Built for reading large docs:** Files open directly in reader mode. Press `F8` to toggle 100% full width for wide tables and code blocks, `F7` for the heading outline, and `Ctrl+F` to search directly inside the rendered view. External file changes reload automatically, and Xephyr/VNC/RDP sessions fall back to software rendering automatically.
-- **Complete GFM support:** Tables, `[!NOTE]`/`[!WARNING]` alerts, task lists, footnotes, superscript/subscript, ~200 languages with one-click copy buttons, local `.md` link navigation, drag & drop, and native PDF export (`Ctrl+P`).
+- **Complete GFM & safe previewing:** Tables, `[!NOTE]`/`[!WARNING]` alerts, task lists, footnotes, superscript/subscript, ~200 languages with one-click copy buttons, local `.md` link navigation, drag & drop, native PDF export (`Ctrl+P`), raw HTML sanitization, and a strict per-session CSP.
 
 ## Installation (`.deb`)
 
-Download the `.deb` package (and optional `.sha256`) from [GitHub Releases](https://github.com/ravelzh/markdown-easy/releases):
+Built for `amd64` on **Linux Mint 22+**, **Ubuntu 24.04+**, and **Debian 13+** (GTK ≥ 4.12, GtkSourceView 5 ≥ 5.2, WebKitGTK 6.0). Download the `.deb` package (and optional `.sha256`) from [GitHub Releases](https://github.com/ravelzh/markdown-easy/releases):
 
 ```bash
 sha256sum -c markdown-easy_<version>_amd64.deb.sha256   # optional
@@ -30,7 +30,7 @@ sudo apt remove markdown-easy
 
 ## Build from Source / Local `.deb`
 
-Requires Rust >= 1.92 and GTK4/WebKitGTK development headers:
+Requires Rust ≥ 1.92 and GTK4/WebKitGTK development headers:
 
 ```bash
 sudo apt install libgtk-4-dev libgtksourceview-5-dev libwebkitgtk-6.0-dev pkg-config build-essential

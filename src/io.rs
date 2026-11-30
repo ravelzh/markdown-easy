@@ -65,7 +65,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 /// Überwacht die aktuell geöffnete Datei auf Änderungen durch externe Programme
-/// (z. B. Git, Skripte oder KI-Agenten) und koalesziert schnelle Folge-Events.
+/// (z. B. Git, Skripte oder externe Editoren) und koalesziert schnelle Folge-Events.
 pub struct FileWatcher {
     monitor: RefCell<Option<gio::FileMonitor>>,
     pending: Rc<Cell<bool>>,
