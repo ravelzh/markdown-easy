@@ -1,15 +1,13 @@
-//! Zoom für Editor und Vorschau.
+//! Font zoom for editor and preview.
 //!
-//! Warum so: `GtkSourceView` hat keinen eigenen Zoom. Der einzige Weg, der
-//! Schrift *und* Zeilenumbruch *und* die Vorschau konsistent skaliert, ist
-//! `font-size` per CSS-Provider je Widget. Ein Provider pro View mit eigener
-//! Klasse verhindert, dass beide Views sich gegenseitig überschreiben.
+//! GtkSourceView lacks built-in zoom, so each view gets its own CSS provider and class
+//! to scale `font-size` consistently without colliding.
 
 use std::cell::{Cell, RefCell};
 
 use gtk::prelude::*;
 
-/// Stufen wie im Browser: 50 % … 320 %, 100 % ist Standard.
+/// Browser-style zoom steps (50%..320%, 100% default).
 pub const STEPS: [f64; 15] = [
     0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6, 1.8, 2.0, 2.4, 2.8, 3.2,
 ];
@@ -34,7 +32,7 @@ impl Zoom {
         }
     }
 
-    /// Hängt ein Widget (TextView) an den Zoom. `base_px` ist die Größe bei 100 %.
+    /// Attaches a TextView widget; `base_px` is the font size at 100%.
     pub fn attach(&self, widget: &impl IsA<gtk::Widget>, class: &str, base_px: f64) {
         widget.as_ref().add_css_class(class);
 
@@ -63,7 +61,7 @@ impl Zoom {
         (STEPS[self.level.get()] * 100.0).round() as i32
     }
 
-    /// Gibt `true` zurück, wenn sich die Stufe tatsächlich geändert hat.
+    /// Returns `true` if the zoom level changed.
     pub fn step(&self, delta: i32) -> bool {
         let next = (self.level.get() as i32 + delta).clamp(0, STEPS.len() as i32 - 1) as usize;
         if next == self.level.get() {

@@ -1,5 +1,4 @@
-//! Automatische GPU-Erkennung und sicherer Software-Fallback (z. B. unter Xephyr,
-//! VNC, RDP, SSH-Forwarding oder X11-Servern unter anderem Benutzer).
+//! GPU detection and software fallback (e.g. Xephyr, VNC, RDP, SSH forwarding, or foreign X11 servers).
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::os::unix::fs::MetadataExt;
@@ -7,7 +6,6 @@ use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
 
-/// Kommandozeilen-Vorgabe für die GPU-Beschleunigung.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum CliOverride {
     Auto,
@@ -15,7 +13,6 @@ pub enum CliOverride {
     ForceSoftware,
 }
 
-/// Ergebnis der beim Programmstart getroffenen Renderer-Entscheidung.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct GpuDecision {
     pub active: bool,
@@ -41,10 +38,9 @@ unsafe extern "C" {
     fn geteuid() -> u32;
 }
 
-/// Ermittelt einmalig vor `gtk::init()` den geeigneten Grafikmodus und setzt bei
-/// Bedarf die nötigen Umgebungsvariablen für GTK4 (`GSK_RENDERER`) und WebKitGTK.
+/// Detects the graphics mode once and sets GTK4/WebKitGTK env vars for software fallback.
 ///
-/// Muss einthreadig vor dem Start von GTK/GLib aufgerufen werden.
+/// Must be called single-threaded before `gtk::init()`.
 pub fn configure(setting_gpu: bool, cli: CliOverride) -> &'static GpuDecision {
     DECISION.get_or_init(|| {
         let decision = decide(setting_gpu, cli);
@@ -55,12 +51,10 @@ pub fn configure(setting_gpu: bool, cli: CliOverride) -> &'static GpuDecision {
     })
 }
 
-/// Ob GPU-Beschleunigung in dieser Sitzung aktiv ist.
 pub fn is_active() -> bool {
     DECISION.get().map(|d| d.active).unwrap_or(true)
 }
 
-/// Grund für den automatischen oder per CLI erzwungenen Software-Fallback, falls aktiv.
 pub fn fallback_reason() -> Option<&'static str> {
     DECISION.get().and_then(|d| d.fallback_reason)
 }
@@ -110,7 +104,7 @@ fn apply_software_env() {
 
 fn set_env_if_unset(key: &str, value: &str) {
     if std::env::var_os(key).is_none() {
-        // SAFETY: `configure()` läuft einthreadig in `main()` vor GTK/GLib-Start.
+        // SAFETY: `configure()` runs single-threaded in `main()` before GTK/GLib starts.
         unsafe { std::env::set_var(key, value) };
     }
 }
@@ -139,7 +133,7 @@ fn detect_software_fallback_reason() -> Option<&'static str> {
         let socket_path = format!("/tmp/.X11-unix/X{display_num}");
         if let Ok(meta) = std::fs::metadata(Path::new(&socket_path)) {
             let socket_uid = meta.uid();
-            // SAFETY: `geteuid()` ist ein thread-sicherer POSIX-Syscall ohne Nebeneffekte.
+            // SAFETY: `geteuid()` is a thread-safe POSIX syscall with no side effects.
             let euid = unsafe { geteuid() };
             if socket_uid != 0 && socket_uid != euid {
                 return Some("X11-Server läuft unter anderem Benutzer (kein MIT-SHM)");
@@ -165,7 +159,7 @@ fn is_truthy_env(key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Zerlegt `DISPLAY` (`[host]:display[.screen]`) in `(host, display_num)`.
+/// Parses `DISPLAY` (`[host]:display[.screen]`) into `(host, display_num)`.
 fn parse_x11_display(display: &str) -> Option<(&str, &str)> {
     let (host, rest) = display.rsplit_once(':')?;
     let display_num = rest.split('.').next().unwrap_or("");
@@ -176,8 +170,7 @@ fn parse_x11_display(display: &str) -> Option<(&str, &str)> {
 }
 
 fn x11_lacks_hardware_dri() -> bool {
-    // SAFETY: `XOpenDisplay(NULL)` öffnet die Standard-DISPLAY-Verbindung; alle Zeiger
-    // werden auf NULL geprüft und anschließend mit `XCloseDisplay` wieder freigegeben.
+    // SAFETY: `XOpenDisplay(NULL)` opens the default DISPLAY; pointers are null-checked and closed via `XCloseDisplay`.
     unsafe {
         let dpy = XOpenDisplay(ptr::null());
         if dpy.is_null() {

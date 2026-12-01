@@ -1,4 +1,4 @@
-//! Hauptfenster: Lesemodus, Editor, Suche, Gliederung und Vollbild-Steuerung.
+//! Main window: preview, editor, search, TOC, and fullscreen.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -76,7 +76,7 @@ pub fn present(app: &gtk::Application, path: Option<PathBuf>) {
     match path {
         Some(path) => win.load_path(path),
         None => {
-            // Leeres Dokument beginnt direkt im Quelltext-Editor.
+            // Start empty documents in editor mode.
             win.set_view_mode(ViewMode::Editor, false);
             win.schedule_preview();
         }
@@ -88,7 +88,7 @@ impl AppWindow {
     fn build(app: &gtk::Application) -> Rc<Self> {
         let settings = Settings::load();
 
-        // --- Quelltext-Editor ------------------------------------------------
+        // --- Source editor ---------------------------------------------------
         let buffer = sourceview5::Buffer::new(None::<&gtk::TextTagTable>);
         if let Some(language) = sourceview5::LanguageManager::default().language("markdown") {
             buffer.set_language(Some(&language));
@@ -116,7 +116,7 @@ impl AppWindow {
             .child(&view)
             .build();
 
-        // --- Vorschau (verzögerte WebView) -----------------------------------
+        // --- Preview (lazy WebView) ------------------------------------------
         let preview = Preview::new(
             theme::dark(),
             settings.full_width,
@@ -140,7 +140,7 @@ impl AppWindow {
             .build();
         paned.set_position(settings.paned);
 
-        // --- Such- und Ersetzen-Leiste ---------------------------------------
+        // --- Search and replace bar ------------------------------------------
         let search_settings = sourceview5::SearchSettings::new();
         search_settings.set_wrap_around(true);
         search_settings.set_case_sensitive(false);
@@ -212,7 +212,7 @@ impl AppWindow {
         search_bar.append(&search_row);
         search_bar.append(&replace_row);
 
-        // --- Kopfleiste ------------------------------------------------------
+        // --- Header bar ------------------------------------------------------
         let header = gtk::HeaderBar::new();
         header.add_css_class("flat");
 
@@ -261,7 +261,6 @@ impl AppWindow {
         title.set_ellipsize(pango::EllipsizeMode::Middle);
         header.set_title_widget(Some(&title));
 
-        // Rechts: Ansicht-Umschalter, Volle Breite, Gliederung, Suche, Vollbild-Zurück, Menü
         let mode_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         mode_box.add_css_class("linked");
         let mut mode_buttons: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
@@ -337,7 +336,7 @@ impl AppWindow {
         header.pack_end(&width_toggle);
         header.pack_end(&mode_box);
 
-        // --- Statusleiste ----------------------------------------------------
+        // --- Status bar ------------------------------------------------------
         let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         statusbar.add_css_class("statusbar");
 
@@ -441,7 +440,7 @@ impl AppWindow {
         win
     }
 
-    // ------------------------------------------------------------- Aktionen
+    // ------------------------------------------------------------- Actions
 
     fn wire_actions(self: &Rc<Self>) {
         self.add_simple_action("new", |s| s.new_document());
@@ -530,7 +529,7 @@ impl AppWindow {
         self.window.add_action(&action);
     }
 
-    // ------------------------------------------------------------- Ereignisse
+    // ------------------------------------------------------------- Events
 
     fn wire_events(self: &Rc<Self>) {
         let s = self.clone();
@@ -564,13 +563,12 @@ impl AppWindow {
             }
         });
 
-        // Vollbild-Status: Statusleiste ausblenden, Zurück-Knopf in Kopfleiste zeigen.
         let s = self.clone();
         self.window.connect_fullscreened_notify(move |_| {
             s.update_chrome();
         });
 
-        // Escape: erst Suche schließen, im Vollbild-Lesemodus auch Vollbild verlassen.
+        // Escape closes search first; in fullscreen viewer mode it exits fullscreen.
         let key_ctl = gtk::EventControllerKey::new();
         key_ctl.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
@@ -591,7 +589,6 @@ impl AppWindow {
         }
         self.window.add_controller(key_ctl);
 
-        // Klick auf lokale Markdown-Links in der Vorschau öffnet das Zieldokument.
         {
             let s = self.clone();
             self.preview.connect_open_file(move |target| {
@@ -599,7 +596,6 @@ impl AppWindow {
             });
         }
 
-        // Trefferzahl aus der WebKit-Lesesuche übernehmen.
         {
             let s = self.clone();
             self.preview.connect_search_count(move |count| {
@@ -615,7 +611,7 @@ impl AppWindow {
         self.wire_drag_and_drop();
         self.wire_close();
 
-        // Suche & Ersetzen
+        // Search & replace
         let s = self.clone();
         self.search_toggle.connect_toggled(move |btn| {
             if s.syncing_widgets.get() {
@@ -658,7 +654,6 @@ impl AppWindow {
                 }
             });
 
-        // Popover bei Bedarf frisch füllen.
         let s = self.clone();
         self.open_popover
             .connect_show(move |_| s.refresh_open_popover());
@@ -667,7 +662,6 @@ impl AppWindow {
         self.toc_popover
             .connect_show(move |_| s.refresh_toc_popover());
 
-        // System-Theme live verfolgen.
         let s = self.clone();
         theme::watch(move || s.refresh_scheme());
 
@@ -682,7 +676,7 @@ impl AppWindow {
         });
     }
 
-    // --------------------------------------------------- Ansicht & Vollbreite
+    // --------------------------------------------------- View & full width
 
     fn set_view_mode(self: &Rc<Self>, mode: ViewMode, persist: bool) {
         let previous_mode = self.mode.replace(mode);
@@ -717,7 +711,7 @@ impl AppWindow {
 
         self.update_chrome();
 
-        // Leseposition nahtlos zwischen Lesemodus und Quelltext übergeben.
+        // Preserve reading position when switching between preview and editor.
         if let Some(line) = reader_line.filter(|&l| l > 1)
             && let Some(mut iter) = self.buffer.iter_at_line((line - 1) as i32)
         {
@@ -736,7 +730,7 @@ impl AppWindow {
             self.schedule_preview();
         }
 
-        // Offene Suche auf den neuen Modus umschalten.
+        // Retarget open search bar to the new mode.
         if self.search_bar.is_visible() {
             if !mode.shows_editor() {
                 self.replace_row.set_visible(false);
@@ -782,14 +776,14 @@ impl AppWindow {
         let mode = self.mode.get();
         let fullscreen = self.window.is_fullscreen();
 
-        // Im reinen Lesemodus ohne ungespeicherte Änderungen bleibt „Speichern" dezent ausgeblendet.
+        // Hide Save in pure viewer mode unless the buffer has unsaved edits.
         self.save_box.set_visible(mode.shows_editor() || modified);
         self.width_toggle.set_visible(mode.shows_preview());
         self.unfullscreen_button.set_visible(fullscreen);
         self.statusbar.set_visible(!fullscreen);
     }
 
-    // ------------------------------------------------------- Gliederung (TOC)
+    // ------------------------------------------------------- Outline (TOC)
 
     fn refresh_toc_popover(self: &Rc<Self>) {
         while let Some(child) = self.toc_list.first_child() {
@@ -830,7 +824,7 @@ impl AppWindow {
     }
 
     fn jump_to_heading(&self, id: &str, line: usize) {
-        // Editor-Cursor auf die Überschrift setzen, damit ein Moduswechsel exakt dort landet.
+        // Move editor cursor to heading so switching modes lands at the same spot.
         let zero_based = line.saturating_sub(1) as i32;
         if let Some(mut iter) = self.buffer.iter_at_line(zero_based) {
             self.buffer.place_cursor(&iter);
@@ -944,9 +938,9 @@ impl AppWindow {
         );
     }
 
-    // --------------------------------------------------- Scroll, Zoom & Drop
+    // --------------------------------------------------- Scroll, zoom & drop
 
-    /// Zeilengenauer Scroll-Gleichlauf anhand der obersten sichtbaren Quelltextzeile.
+    /// Line-accurate scroll sync using the top visible editor line.
     fn wire_scroll_sync(self: &Rc<Self>) {
         let s = self.clone();
         let editor_adj = self.editor_scroller.vadjustment();
@@ -1036,9 +1030,8 @@ impl AppWindow {
         });
     }
 
-    // ------------------------------------------------------------- Dokumente
+    // ------------------------------------------------------------- Documents
 
-    /// Fragt bei ungespeicherten Änderungen mit „Abbrechen / Verwerfen / Speichern" nach.
     fn confirm_unsaved_then(self: &Rc<Self>, next: impl FnOnce(&Rc<Self>) + 'static) {
         if !self.buffer.is_modified() {
             next(self);
@@ -1140,7 +1133,7 @@ impl AppWindow {
             let Some(s) = weak.upgrade() else {
                 return;
             };
-            // Eigene ungespeicherte Änderungen niemals stillschweigend überschreiben.
+            // Never silently overwrite unsaved local edits.
             if s.buffer.is_modified() {
                 s.flash_status("Datei wurde extern geändert (lokale Änderungen behalten)");
                 return;
@@ -1253,7 +1246,7 @@ impl AppWindow {
             .unwrap_or_else(|| "Unbenannt.md".to_string())
     }
 
-    // ------------------------------------------------------------- Vorschau
+    // ------------------------------------------------------------- Preview
 
     fn schedule_preview(self: &Rc<Self>) {
         if self.preview_pending.replace(true) {
@@ -1289,10 +1282,10 @@ impl AppWindow {
         self.toc_button.set_visible(has_headings);
     }
 
-    // ----------------------------------------------------- Suchen & Ersetzen
+    // ----------------------------------------------------- Search & replace
 
     fn show_search(self: &Rc<Self>, with_replace: bool) {
-        // Ersetzen verändert den Quelltext -> bei Bedarf geteilte Ansicht öffnen.
+        // Replace mutates source -> switch to split view if needed.
         if with_replace && !self.mode.get().shows_editor() {
             self.set_view_mode(ViewMode::Split, false);
         }
@@ -1389,7 +1382,7 @@ impl AppWindow {
             return;
         }
 
-        // Vom Ende (vorwärts) bzw. Anfang (rückwärts) der aktuellen Auswahl weitersuchen.
+        // Continue from end (forward) or start (backward) of current selection.
         let anchor = match self.buffer.selection_bounds() {
             Some((start, end)) => {
                 if forward {
@@ -1442,7 +1435,7 @@ impl AppWindow {
         }
     }
 
-    // --------------------------------------------------- Popover & Drei-Punkte-Menü
+    // --------------------------------------------------- Popovers & menu
 
     fn refresh_open_popover(self: &Rc<Self>) {
         while let Some(child) = self.open_list.first_child() {
@@ -1500,7 +1493,6 @@ impl AppWindow {
             list.remove(&child);
         }
 
-        // Werkzeugzeile: Zoom links, Design-Umschalter rechts
         let tools = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         tools.add_css_class("menu-tools");
         tools.set_margin_bottom(6);
@@ -1562,7 +1554,6 @@ impl AppWindow {
         *self.theme_buttons.borrow_mut() = theme_buttons;
         list.append(&tools);
 
-        // Schnellschalter: Volle Seitenbreite & GPU
         let width_switch = gtk::Switch::builder()
             .active(self.preview.is_full_width())
             .valign(gtk::Align::Center)
@@ -1665,7 +1656,7 @@ impl AppWindow {
         button
     }
 
-    // ------------------------------------------------------------- Status & Persistenz
+    // ------------------------------------------------------------- Status & persistence
 
     fn after_zoom(&self) {
         self.preview.set_zoom(self.zoom.percent());
@@ -1748,7 +1739,7 @@ impl AppWindow {
     }
 }
 
-// ------------------------------------------------------------- Hilfsfunktionen
+// ------------------------------------------------------------- Helpers
 
 fn switch_row(label_text: &str, tooltip: &str, switch: &gtk::Switch) -> gtk::Box {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);

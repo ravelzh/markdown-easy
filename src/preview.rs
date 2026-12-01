@@ -1,10 +1,7 @@
-//! Einheitliche Markdown-Vorschau auf Basis von WebKitGTK 6.0.
+//! WebKitGTK 6.0 preview backend.
 //!
-//! KISS-Prinzip: genau ein Vorschau-Backend, verzögert gebaut (erst beim ersten
-//! Einblenden der Vorschau – wer nur im Quelltext editiert, zahlt 0 MB WebKit).
-//! Die HTML-Hülle wird einmalig geladen; danach ersetzt JavaScript nur geänderte
-//! Top-Level-Blöcke (`div.md-block`), wodurch weder Flackern noch Scrollsprünge
-//! entstehen.
+//! Built lazily on first preview reveal so editor-only mode allocates no WebKit process.
+//! Loads the HTML shell once and patches changed top-level blocks (`div.md-block`) via JS.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -84,7 +81,6 @@ impl Preview {
         self.headings.borrow().clone()
     }
 
-    /// Rendert Markdown in Blöcke + Gliederung und patcht das WebView-DOM.
     pub fn set_markdown(&self, markdown: &str) {
         *self.markdown.borrow_mut() = markdown.to_string();
         let rendered = render(markdown, self.dark.get());
@@ -94,8 +90,7 @@ impl Preview {
         inner.apply_blocks(rendered.blocks);
     }
 
-    /// Nur die Überschriften aktualisieren (wenn die Vorschau ausgeblendet ist,
-    /// ohne die WebView oder das HTML/Code-Highlighting aufzubauen).
+    /// Updates headings without initializing WebView or rendering HTML.
     pub fn update_headings_only(&self, markdown: &str) {
         *self.markdown.borrow_mut() = markdown.to_string();
         *self.headings.borrow_mut() = extract_headings(markdown);
@@ -114,7 +109,7 @@ impl Preview {
 
         if let Some(inner) = self.inner.borrow().clone() {
             inner.set_theme(dark, &bg, &fg);
-            // Syntect-Farben hängen vom Hell/Dunkel-Modus ab -> Blöcke neu highlighten.
+            // Re-highlight code blocks when switching between light and dark.
             if dark_changed && !self.markdown.borrow().is_empty() {
                 let rendered = render(&self.markdown.borrow(), dark);
                 inner.apply_blocks(rendered.blocks);
@@ -154,7 +149,7 @@ impl Preview {
         }
     }
 
-    /// Zeilengenauer Scroll-Gleichlauf anhand der `data-line`-Attribute.
+    /// Line-accurate scroll sync via `data-line` attributes.
     pub fn scroll_to_line(&self, line: f64, fraction_fallback: f64) {
         let Some(inner) = self.inner.borrow().clone() else {
             return;
@@ -170,14 +165,13 @@ impl Preview {
         }
     }
 
-    /// Zuletzt im Lesemodus oben sichtbare Quellzeile (für nahtlosen Wechsel in den Editor).
+    /// Last top visible source line in preview (for seamless switch to editor).
     pub fn current_line(&self) -> Option<usize> {
         let inner = self.inner.borrow();
         let view = &inner.as_ref()?.view;
         view.title()?.as_str().parse::<usize>().ok()
     }
 
-    /// Springt weich zu einer Überschrift in der Vorschau und hebt sie kurz hervor.
     pub fn scroll_to_heading(&self, id: &str) {
         let inner = self.ensure();
         if inner.ready.get() {
@@ -188,7 +182,7 @@ impl Preview {
         }
     }
 
-    // -------------------------------------------------------- Suche im Lesen
+    // -------------------------------------------------------- Preview search
 
     pub fn search(&self, query: &str, case_sensitive: bool) {
         let inner = self.ensure();
@@ -234,12 +228,12 @@ impl Preview {
         }
     }
 
-    // -------------------------------------------------------- Drucken / PDF
+    // -------------------------------------------------------- Print / PDF
 
     pub fn print(&self, parent: &impl IsA<gtk::Window>) {
         let inner = self.ensure();
         if !self.markdown.borrow().is_empty() && inner.pending_blocks.borrow().is_none() {
-            // Sicherstellen, dass aktuelles Dokument gerendert vorliegt.
+            // Ensure current document is rendered before printing.
             let rendered = render(&self.markdown.borrow(), self.dark.get());
             inner.apply_blocks(rendered.blocks);
         }
@@ -251,7 +245,7 @@ impl Preview {
         self.inner.borrow().is_some()
     }
 
-    // -------------------------------------------------------- Interner Aufbau
+    // -------------------------------------------------------- Internal setup
 
     fn ensure(&self) -> Rc<WebInner> {
         if let Some(existing) = self.inner.borrow().clone() {
@@ -312,7 +306,6 @@ impl WebInner {
             view.set_background_color(&color);
         }
 
-        // Trefferzähler für die integrierte Vorschau-Suche.
         if let Some(finder) = view.find_controller() {
             let count_cb = on_search_count.clone();
             finder.connect_counted_matches(move |_, count| {
@@ -367,11 +360,10 @@ impl WebInner {
             }
         });
 
-        // Navigation abfangen:
-        // - http/https/mailto -> Systembrowser
-        // - lokale .md/.txt   -> direkt in Markdown Easy öffnen
-        // - andere Dateien    -> Standard-App des Systems
-        // Damit navigiert WebKit niemals aus unserer Shell-Seite heraus.
+        // Intercept user navigation so WebKit never leaves the shell page:
+        // - http/https/mailto -> system browser
+        // - local .md/.txt   -> open in Markdown Easy
+        // - other files      -> system default app
         inner.view.connect_decide_policy(move |_, decision, kind| {
             if kind != webkit6::PolicyDecisionType::NavigationAction {
                 return false;
@@ -402,7 +394,7 @@ impl WebInner {
             }
 
             if uri.starts_with("file://") {
-                // Reine Anker-Sprünge werden schon in JS behandelt; zur Sicherheit blocken.
+                // Anchor jumps are handled in JS; ignore here for safety.
                 let clean_uri = uri.split('#').next().unwrap_or(&uri);
                 if let Some(path) = gtk::gio::File::for_uri(clean_uri).path()
                     && path.is_file()
@@ -528,7 +520,7 @@ fn default_palette(dark: bool) -> (&'static str, &'static str) {
     }
 }
 
-// ------------------------------------------------------------- HTML-Hülle & JS
+// ------------------------------------------------------------- HTML shell & JS
 
 fn shell_html(css: &str, base_uri: &str, full_width: bool) -> String {
     let body_class = if full_width { "full-width" } else { "" };
@@ -723,7 +715,7 @@ document.addEventListener('click', function (ev) {
 </body>
 </html>"#;
 
-// ------------------------------------------------------------- Lesetypografie & CSS
+// ------------------------------------------------------------- Reading CSS
 
 fn style(dark: bool, background: &str, foreground: &str) -> String {
     let (muted, border, subtle_bg, code_bg, link, row_hover, flash_bg) = if dark {
@@ -833,7 +825,7 @@ blockquote {
 }
 blockquote > :last-child { margin-bottom: 0; }
 
-/* GFM-Hinweisboxen ([!NOTE], [!TIP], [!IMPORTANT], [!WARNING], [!CAUTION]) */
+/* GFM alerts */
 .markdown-alert {
   margin: 16px 0;
   padding: 12px 16px;
@@ -891,7 +883,6 @@ kbd {
   padding: 0.12em 0.42em;
 }
 
-/* Codeblöcke mit Sprach-Label & Kopieren-Schaltfläche */
 .code-block {
   position: relative;
   margin: 16px 0;
@@ -960,7 +951,7 @@ pre code {
 }
 pre code span { background: none !important; }
 
-/* Tabellen: sauber scrollbar auf schmaler Spalte, volle Entfaltung bei Vollbreite */
+/* Scrollable tables in narrow column, unconstrained in full-width */
 .table-wrap {
   overflow-x: auto;
   max-width: 100%;
@@ -999,7 +990,6 @@ img {
   border-radius: 6px;
 }
 
-/* Mathe-Ausdrücke */
 .math-inline {
   font-family: "Cambria Math", "STIX Two Math", ui-monospace, monospace;
   font-size: 0.96em;

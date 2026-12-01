@@ -1,13 +1,10 @@
-//! Schlanke Persistenz ohne GSettings-Schema und ohne zusätzliche Crates.
-//!
-//! Format: `key=value` pro Zeile in `$XDG_CONFIG_HOME/markdown-easy/config.ini`.
+//! Lightweight `key=value` persistence in `$XDG_CONFIG_HOME/markdown-easy/config.ini`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 
 use crate::zoom::{DEFAULT_LEVEL, STEPS};
 
-/// Ansicht eines Dokuments.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ViewMode {
     Editor,
@@ -71,7 +68,6 @@ impl ViewMode {
     }
 }
 
-/// Farbschema: dem System folgen oder explizit erzwingen.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeMode {
     System,
@@ -116,9 +112,8 @@ pub struct Settings {
     pub zoom: usize,
     pub view: ViewMode,
     pub theme: ThemeMode,
-    /// Volle Seitenbreite statt begrenzter Lesespalte (ideal für breite Tabellen).
+    /// Full page width instead of a narrow reading column.
     pub full_width: bool,
-    /// GPU-Beschleunigung für GTK und WebKit.
     pub gpu: bool,
     pub width: i32,
     pub height: i32,

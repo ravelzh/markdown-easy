@@ -1,4 +1,4 @@
-//! Einstiegspunkt: CLI-Optionen, GApplication-Lifecycle, globale Tastenkürzel.
+//! Entry point: CLI parsing, GApplication lifecycle, global shortcuts.
 
 #![deny(unsafe_code)]
 
@@ -46,7 +46,7 @@ fn main() -> glib::ExitCode {
         }
     }
 
-    // GPU-Wahl muss vor gtk::init() stehen: GSK liest die Variable beim Start.
+    // Must run before gtk::init() so GSK picks up the renderer override.
     gpu::configure(settings::Settings::load().gpu, cli_gpu);
 
     let app = gtk::Application::builder()

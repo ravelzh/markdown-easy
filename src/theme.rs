@@ -1,12 +1,11 @@
-//! Theme-Integration: dezentes App-CSS, Farberkennung aus dem System, Live-Wechsel.
+//! System theme detection, minimal app CSS, and live theme-change watching.
 
 use std::rc::Rc;
 
 use gtk::prelude::*;
 use gtk::{gdk, gio};
 
-/// Bewusst schlank: das System-Theme (z. B. Mint-Y oder eigene Custom-Themes)
-/// bestimmt Farben, Kontraste und Akzente.
+/// Intentionally minimal so colors, contrast, and accents come from the system theme.
 pub const APP_CSS: &str = r#"
 .statusbar {
   padding: 3px 12px;
@@ -74,8 +73,7 @@ pub fn install() {
     }
 }
 
-/// Prüft anhand der tatsächlich aufgelösten Vordergrundfarbe des Widgets, ob
-/// ein dunkles Theme aktiv ist (zuverlässig auch bei Custom-Themes).
+/// Infers dark mode from the widget's resolved foreground luminance (works with custom themes).
 pub fn dark_for(widget: &impl IsA<gtk::Widget>) -> bool {
     let color = foreground(widget);
     let luminance = 0.2126 * color.red() + 0.7152 * color.green() + 0.0722 * color.blue();
@@ -85,7 +83,7 @@ pub fn dark_for(widget: &impl IsA<gtk::Widget>) -> bool {
     dark()
 }
 
-/// Fallback vor dem ersten Widget-Map: Prefer-Dark, Theme-Name, Desktop-Portal.
+/// Fallback before the first widget is mapped: prefer-dark, theme name, desktop portal.
 pub fn dark() -> bool {
     if let Some(settings) = gtk::Settings::default() {
         if settings.is_gtk_application_prefer_dark_theme() {
@@ -118,7 +116,6 @@ fn color_scheme_dark() -> Option<bool> {
     None
 }
 
-/// Meldet Theme- und Farbschema-Wechsel zur Laufzeit.
 pub fn watch(callback: impl Fn() + 'static) {
     let callback = Rc::new(callback);
 

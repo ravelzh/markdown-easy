@@ -1,7 +1,7 @@
-//! Reiner Markdown-zu-HTML-Compiler ohne GTK-Abhängigkeit.
+//! Pure Markdown-to-HTML compiler without GTK dependencies.
 //!
-//! Liefert pro Top-Level-Block fertiges HTML samt Quellzeile (`line`) für
-//! zeilengenauen Scroll-Gleichlauf sowie alle Überschriften für die Gliederung.
+//! Emits per-top-level-block HTML with source line numbers (`line`) for scroll sync
+//! and extracted headings for the table of contents.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -12,34 +12,30 @@ use pulldown_cmark::{
     TagEnd, html,
 };
 
-/// Ab dieser Dokumentgröße schaltet die Live-Vorschau ab, um Speicher und CPU zu schonen.
+/// Live preview disables above this character count to save memory and CPU.
 pub const PREVIEW_LIMIT_CHARS: usize = 3_000_000;
 
-/// Eintrag im Inhaltsverzeichnis (Gliederung).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Heading {
     pub level: u8,
     pub title: String,
     pub id: String,
-    /// 1-basierte Zeile im Quelltext.
+    /// 1-based source line.
     pub line: usize,
 }
 
-/// Ein einzelner Top-Level-Block für inkrementelles DOM-Patching.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BlockHtml {
-    /// 1-basierte Startzeile im Quelltext.
+    /// 1-based start line in source.
     pub line: usize,
     pub html: String,
 }
 
-/// Ergebnis eines Render-Durchlaufs.
 pub struct Rendered {
     pub blocks: Vec<BlockHtml>,
     pub headings: Vec<Heading>,
 }
 
-/// Kennzahlen für die Statusleiste.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DocStats {
     pub lines: usize,
@@ -57,7 +53,7 @@ impl DocStats {
         };
         let words = text.split_whitespace().count();
         let chars = text.chars().count();
-        // Übliches Lesetempo für Sachtexte/Doku: ~220 Wörter pro Minute.
+        // Assume ~220 WPM reading speed.
         let reading_minutes = if words == 0 { 0 } else { words.div_ceil(220) };
         DocStats {
             lines,
@@ -128,8 +124,7 @@ pub fn render(markdown: &str, dark: bool) -> Rendered {
     Rendered { blocks, headings }
 }
 
-/// Schneller Überschriften-Scan ohne HTML-Erzeugung oder Code-Highlighting
-/// (für die Gliederung im reinen Quelltext-Modus).
+/// Fast heading scan without HTML rendering or syntax highlighting (for editor-only TOC).
 pub fn extract_headings(markdown: &str) -> Vec<Heading> {
     let line_index = LineIndex::new(markdown);
     let mut headings = Vec::new();
@@ -206,7 +201,7 @@ fn flush_block(
         return;
     }
 
-    // YAML-Frontmatter ausblenden.
+    // Strip frontmatter metadata blocks.
     if matches!(
         events.first(),
         Some(Event::Start(Tag::MetadataBlock(
@@ -217,7 +212,6 @@ fn flush_block(
         return;
     }
 
-    // Codeblöcke erhalten Syntax-Highlighting + Kopieren-Schaltfläche.
     if let Some(code_html) = render_code_block(events, dark) {
         blocks.push(BlockHtml {
             line,
@@ -227,7 +221,7 @@ fn flush_block(
         return;
     }
 
-    // Überschriften mit stabiler Anker-ID versehen und für die Gliederung merken.
+    // Assign stable unique anchor IDs to headings and record them for TOC.
     if let Some((level, custom_id, classes, attrs)) = extract_heading_start(events) {
         let title = plain_text_of(events);
         let base_slug = custom_id.unwrap_or_else(|| slugify(&title));
@@ -337,7 +331,7 @@ fn heading_level_num(level: HeadingLevel) -> u8 {
     }
 }
 
-/// Erzeugt GitHub-kompatible Anker-Slugs (inkl. Umlaute/Unicode-Alphanumerik).
+/// Generates GitHub-style anchor slugs (preserving Unicode alphanumerics).
 pub fn slugify(title: &str) -> String {
     let mut slug = String::with_capacity(title.len());
     for ch in title.chars() {
@@ -368,8 +362,7 @@ fn unique_slug(seen: &mut HashMap<String, usize>, base: &str) -> String {
     result
 }
 
-/// Wandelt nackte `http://`- und `https://`-URLs außerhalb bestehender Links/Code-Spans
-/// in klickbare GFM-Autolinks um.
+/// Converts bare `http://` and `https://` URLs outside links/images into autolinks.
 fn autolink_events<'a>(events: Vec<Event<'a>>) -> Vec<Event<'a>> {
     let mut out = Vec::with_capacity(events.len());
     let mut in_link_or_image: u32 = 0;
@@ -404,7 +397,7 @@ fn push_autolinked_text<'a>(out: &mut Vec<Event<'a>>, text: &CowStr<'a>) {
         let abs_start = cursor + start;
         let abs_end = abs_start + len;
 
-        // Nur verlinken, wenn vor dem Schema kein Wortzeichen/Anführungszeichen klebt.
+        // Only autolink at word boundaries or opening delimiters.
         let valid_boundary = abs_start == 0
             || raw[..abs_start]
                 .chars()
@@ -456,7 +449,7 @@ fn next_bare_url(s: &str) -> Option<(usize, usize)> {
         .find(|ch: char| ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '\''))
         .unwrap_or(rest.len());
 
-    // Satzzeichen am Ende abschneiden, balancierte Klammern (z. B. Wikipedia) behalten.
+    // Trim trailing punctuation while keeping balanced parentheses (e.g. Wikipedia URLs).
     while end > 0 {
         let candidate = &rest[..end];
         let Some(last) = candidate.chars().next_back() else {
@@ -484,7 +477,7 @@ fn next_bare_url(s: &str) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-// ------------------------------------------------------------- Code-Blöcke
+// ------------------------------------------------------------- Code blocks
 
 fn render_code_block(events: &[Event<'_>], dark: bool) -> Option<String> {
     let mut iter = events.iter();
@@ -533,8 +526,7 @@ fn theme_set() -> &'static syntect::highlighting::ThemeSet {
     SET.get_or_init(syntect::highlighting::ThemeSet::load_defaults)
 }
 
-/// Gibt ausschließlich den inneren HTML-Inhalt zurück (ohne äußeres `<pre><code>`),
-/// gecacht nach `(Sprache, Code, Dark-Mode)` für verzögerungsfreies Live-Tippen.
+/// Returns inner highlighted HTML (no outer `<pre><code>`), cached by `(lang, code, dark)`.
 fn highlight_code_inner(code: &str, language: &str, dark: bool) -> String {
     use syntect::easy::HighlightLines;
     use syntect::html::{IncludeBackground, styled_line_to_highlighted_html};
@@ -687,7 +679,7 @@ fn escape_html(text: &str) -> String {
     out
 }
 
-// ------------------------------------------------------------- Zeilen-Index
+// ------------------------------------------------------------- Line index
 
 struct LineIndex {
     newlines: Vec<usize>,
@@ -703,7 +695,7 @@ impl LineIndex {
         LineIndex { newlines }
     }
 
-    /// 1-basierte Zeilennummer für ein Byte-Offset.
+    /// 1-based line number for a byte offset.
     fn line_at(&self, byte_offset: usize) -> usize {
         self.newlines.partition_point(|&pos| pos < byte_offset) + 1
     }
@@ -829,7 +821,7 @@ mod tests {
     #[ignore = "Benchmark: cargo test --release -- --ignored --nocapture bench_render"]
     fn bench_render() {
         let sample = "# Kapitel\n\nEin Absatz mit **Fettdruck**, `code` und https://example.org.\n\n| A | B | C |\n|---|---|---|\n| 1 | 2 | 3 |\n\n```rust\nfn add(a: i32, b: i32) -> i32 { a + b }\n```\n";
-        let big = sample.repeat(2_000); // ~350 KB inkl. 2000 Rust-Codeblöcke & Tabellen
+        let big = sample.repeat(2_000); // ~350 KB with 2000 Rust code blocks & tables
         let plain_big =
             "# Titel\n\nAbsatz mit **Text** und Liste:\n- Punkt A\n- Punkt B\n\n".repeat(12_000);
 

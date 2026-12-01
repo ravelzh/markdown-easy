@@ -1,4 +1,4 @@
-//! Asynchrones Datei-I/O, atomares Speichern, Dateiüberwachung und Zuletzt-Liste.
+//! Async file I/O, atomic writes, file watching, and recent-files list.
 
 use std::cell::{Cell, RefCell};
 use std::io::Write;
@@ -11,7 +11,6 @@ use gtk::{gio, glib};
 
 pub const SUPPORTED_PATTERNS: [&str; 5] = ["*.md", "*.markdown", "*.mdown", "*.mkd", "*.txt"];
 
-/// Liest eine Datei blockierungsfrei im Hintergrund-Pool von GIO.
 pub fn read_file_async(path: PathBuf, done: impl FnOnce(std::io::Result<String>) + 'static) {
     glib::spawn_future_local(async move {
         let result = gio::spawn_blocking(move || {
@@ -23,7 +22,7 @@ pub fn read_file_async(path: PathBuf, done: impl FnOnce(std::io::Result<String>)
     });
 }
 
-/// Speichert eine Datei atomar (`tmp` + `fsync` + `rename`) ohne UI-Blockade.
+/// Writes atomically via temp file, `fsync`, and `rename`.
 pub fn write_file_async(
     path: PathBuf,
     data: Vec<u8>,
@@ -64,8 +63,7 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Überwacht die aktuell geöffnete Datei auf Änderungen durch externe Programme
-/// (z. B. Git, Skripte oder externe Editoren) und koalesziert schnelle Folge-Events.
+/// Watches the open file for external edits and coalesces rapid events.
 pub struct FileWatcher {
     monitor: RefCell<Option<gio::FileMonitor>>,
     pending: Rc<Cell<bool>>,
@@ -125,7 +123,7 @@ impl FileWatcher {
     }
 }
 
-/// Basis-URI für relative Bilder/Links: das Elternverzeichnis der Datei mit `/`.
+/// Parent directory URI with trailing slash for resolving relative links/images.
 pub fn base_uri(path: &Path) -> Option<String> {
     let directory = path.parent()?;
     let uri = gio::File::for_path(directory).uri().to_string();
