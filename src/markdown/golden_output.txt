@@ -1,0 +1,132 @@
+== dark=false
+@5
+<h1 id="einführung">Einführung</h1>
+@7
+<p>Absatz mit <strong>fett</strong>, <code>code</code>, <span class="math math-inline">x^2</span> und <a href="https://example.com/a(b)">https://example.com/a(b)</a>, oder (<a href="https://rust-lang.org">https://rust-lang.org</a>). Kein Link: xhttps://nope.example.</p>
+@9
+<h2 id="details">Details</h2>
+@11
+<h2 id="details-1">Details</h2>
+@13
+<h2 id="anker-id">Eigenes</h2>
+@15
+<div class="table-wrap"><table><thead><tr><th style="text-align: left">Spalte A</th><th style="text-align: right">Spalte B</th></tr></thead><tbody>
+<tr><td style="text-align: left">1</td><td style="text-align: right"><a href="https://example.org/t">https://example.org/t</a></td></tr>
+</tbody></table></div>
+@19
+<div class="code-block"><div class="code-header"><span class="code-lang">rust</span><button class="copy-btn" type="button" title="Code kopieren">Kopieren</button></div><pre><code><span style="font-weight:bold;color:#a71d5d;">fn </span><span style="font-weight:bold;color:#795da3;">main</span><span style="color:#323232;">() {
+</span><span style="color:#323232;">    println!(</span><span style="color:#183691;">&quot;Hallo &lt;Welt&gt; &amp; </span><span style="color:#0086b3;">\&quot;</span><span style="color:#183691;">du</span><span style="color:#0086b3;">\&quot;</span><span style="color:#183691;">&quot;</span><span style="color:#323232;">);
+</span><span style="color:#323232;">}
+</span></code></pre></div>
+@25
+<div class="code-block"><button class="copy-btn floating" type="button" title="Code kopieren">Kopieren</button><pre><code>plain &lt;code&gt; &amp; &quot;quoted&quot;
+</code></pre></div>
+@29
+<div class="code-block"><button class="copy-btn floating" type="button" title="Code kopieren">Kopieren</button><pre><code>indented code
+</code></pre></div>
+@31
+&lt;script&gt;alert(1)&lt;/script&gt;
+@33
+&lt;img src=x onerror=&quot;alert(1)&quot;&gt;
+@35
+<details><summary>Info</summary><kbd>F8</kbd></details>
+@37
+<p><a href="">click</a> <img src="" alt="bild" /> <a href="https://ok.example" title="T">ok</a></p>
+@39
+<p>Text mit Fußnote<sup class="footnote-reference"><a href="#1">1</a></sup> und &lt;span onclick=&quot;x()&quot;&gt;inline</span>.</p>
+@43
+<blockquote class="markdown-alert-warning">
+<p>Achtung!</p>
+</blockquote>
+@46
+<ul>
+<li><input disabled="" type="checkbox" checked=""/>
+erledigt</li>
+<li><input disabled="" type="checkbox"/>
+offen</li>
+</ul>
+@49
+<dl>
+<dt>Begriff</dt>
+<dd>Definition</dd>
+</dl>
+@52
+<p><del>durch</del> H~2~O x^2^</p>
+@53
+<hr class="footnotes-sep">
+@41
+<div class="footnote-definition" id="1"><sup class="footnote-definition-label">1</sup>
+<p>Inhalt der Fußnote mit <a href="https://fn.example">https://fn.example</a>.</p>
+</div>
+#1 einführung 5 Einführung
+#2 details 9 Details
+#2 details-1 11 Details
+#2 anker-id 13 Eigenes
+== dark=true
+@5
+<h1 id="einführung">Einführung</h1>
+@7
+<p>Absatz mit <strong>fett</strong>, <code>code</code>, <span class="math math-inline">x^2</span> und <a href="https://example.com/a(b)">https://example.com/a(b)</a>, oder (<a href="https://rust-lang.org">https://rust-lang.org</a>). Kein Link: xhttps://nope.example.</p>
+@9
+<h2 id="details">Details</h2>
+@11
+<h2 id="details-1">Details</h2>
+@13
+<h2 id="anker-id">Eigenes</h2>
+@15
+<div class="table-wrap"><table><thead><tr><th style="text-align: left">Spalte A</th><th style="text-align: right">Spalte B</th></tr></thead><tbody>
+<tr><td style="text-align: left">1</td><td style="text-align: right"><a href="https://example.org/t">https://example.org/t</a></td></tr>
+</tbody></table></div>
+@19
+<div class="code-block"><div class="code-header"><span class="code-lang">rust</span><button class="copy-btn" type="button" title="Code kopieren">Kopieren</button></div><pre><code><span style="color:#cc99cc;">fn </span><span style="color:#6699cc;">main</span><span style="color:#d3d0c8;">() {
+</span><span style="color:#d3d0c8;">    println!(&quot;</span><span style="color:#99cc99;">Hallo &lt;Welt&gt; &amp; </span><span style="color:#66cccc;">\&quot;</span><span style="color:#99cc99;">du</span><span style="color:#66cccc;">\&quot;</span><span style="color:#d3d0c8;">&quot;);
+</span><span style="color:#d3d0c8;">}
+</span></code></pre></div>
+@25
+<div class="code-block"><button class="copy-btn floating" type="button" title="Code kopieren">Kopieren</button><pre><code>plain &lt;code&gt; &amp; &quot;quoted&quot;
+</code></pre></div>
+@29
+<div class="code-block"><button class="copy-btn floating" type="button" title="Code kopieren">Kopieren</button><pre><code>indented code
+</code></pre></div>
+@31
+&lt;script&gt;alert(1)&lt;/script&gt;
+@33
+&lt;img src=x onerror=&quot;alert(1)&quot;&gt;
+@35
+<details><summary>Info</summary><kbd>F8</kbd></details>
+@37
+<p><a href="">click</a> <img src="" alt="bild" /> <a href="https://ok.example" title="T">ok</a></p>
+@39
+<p>Text mit Fußnote<sup class="footnote-reference"><a href="#1">1</a></sup> und &lt;span onclick=&quot;x()&quot;&gt;inline</span>.</p>
+@43
+<blockquote class="markdown-alert-warning">
+<p>Achtung!</p>
+</blockquote>
+@46
+<ul>
+<li><input disabled="" type="checkbox" checked=""/>
+erledigt</li>
+<li><input disabled="" type="checkbox"/>
+offen</li>
+</ul>
+@49
+<dl>
+<dt>Begriff</dt>
+<dd>Definition</dd>
+</dl>
+@52
+<p><del>durch</del> H~2~O x^2^</p>
+@53
+<hr class="footnotes-sep">
+@41
+<div class="footnote-definition" id="1"><sup class="footnote-definition-label">1</sup>
+<p>Inhalt der Fußnote mit <a href="https://fn.example">https://fn.example</a>.</p>
+</div>
+#1 einführung 5 Einführung
+#2 details 9 Details
+#2 details-1 11 Details
+#2 anker-id 13 Eigenes
+toc 1 einführung 5 Einführung
+toc 2 details 9 Details
+toc 2 details-1 11 Details
+toc 2 anker-id 13 Eigenes
