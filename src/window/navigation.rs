@@ -1,89 +1,49 @@
-//! Link navigation: trail bar (pathbar of followed links), back/forward, position restore.
+//! Link navigation: follow links, back/forward, restore reading position.
 //!
-//! UX rules (GNOME HIG / browser conventions):
-//! - The bar only appears once a link was followed (progressive disclosure).
-//! - Entries ahead of the current one stay visible but dimmed (Nautilus pathbar).
-//! - Back/forward: buttons, Alt+←/→, mouse side buttons, XF86Back/Forward; Alt+Home = start.
-//!   Plain arrow keys stay reserved for cursor movement and scrolling.
+//! Shortcuts follow the GNOME HIG keyboard reference: Alt+← back, Alt+→ forward,
+//! Alt+Home "navigates to the starting location". Mouse side buttons and
+//! XF86Back/Forward are additional. Plain arrow keys stay reserved for the cursor.
 
-use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib, pango};
+use gtk::{gdk, gio, glib};
 
 use super::AppWindow;
-use crate::history::Entry;
 use crate::link::DocTarget;
 use crate::markdown::slugify;
-
-pub(super) struct TrailBar {
-    pub(super) root: gtk::Box,
-    scroller: gtk::ScrolledWindow,
-    crumbs: gtk::Box,
-}
-
-impl TrailBar {
-    pub(super) fn new() -> Self {
-        let back = gtk::Button::builder()
-            .icon_name("go-previous-symbolic")
-            .tooltip_text("Zurück (Alt+←)")
-            .action_name("win.go-back")
-            .build();
-        let forward = gtk::Button::builder()
-            .icon_name("go-next-symbolic")
-            .tooltip_text("Vor (Alt+→)")
-            .action_name("win.go-forward")
-            .build();
-        let nav = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        nav.add_css_class("linked");
-        nav.append(&back);
-        nav.append(&forward);
-
-        let crumbs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        let scroller = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::External)
-            .vscrollbar_policy(gtk::PolicyType::Never)
-            .hexpand(true)
-            .child(&crumbs)
-            .build();
-
-        let root = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-        root.add_css_class("trail-bar");
-        root.set_visible(false);
-        root.append(&nav);
-        root.append(&scroller);
-
-        TrailBar {
-            root,
-            scroller,
-            crumbs,
-        }
-    }
-}
 
 impl AppWindow {
     pub(super) fn wire_navigation(self: &Rc<Self>) {
         // Bind the index first: `go_to` may borrow the history mutably right away.
         self.add_simple_action("go-back", |s| {
             let target = s.history.borrow().back_index();
-            if let Some(index) = target {
-                s.go_to(index);
-            }
+            target.inspect(|&i| s.go_to(i));
         });
         self.add_simple_action("go-forward", |s| {
             let target = s.history.borrow().forward_index();
-            if let Some(index) = target {
-                s.go_to(index);
-            }
+            target.inspect(|&i| s.go_to(i));
         });
         self.add_simple_action("go-start", |s| s.go_to(0));
+        // Trail entries: `win.go-to(u32 index)`.
+        let go_to = gio::SimpleAction::new("go-to", Some(glib::VariantTy::UINT32));
+        let s = self.clone();
+        go_to.connect_activate(move |_, param| {
+            if let Some(index) = param.and_then(|p| p.get::<u32>()) {
+                s.go_to(index as usize);
+            }
+        });
+        self.window.add_action(&go_to);
 
         let s = self.clone();
         self.preview
             .connect_open_link(move |target| s.follow_link(target));
+        self.wire_mouse_nav();
+        self.refresh_trail();
+    }
 
-        // Mouse side buttons (8 = back, 9 = forward), also over the WebView.
+    /// Mouse side buttons (8 = back, 9 = forward), captured before the WebView.
+    fn wire_mouse_nav(self: &Rc<Self>) {
         let gesture = gtk::GestureClick::new();
         gesture.set_button(0);
         gesture.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -98,8 +58,6 @@ impl AppWindow {
             s.activate_nav(action);
         });
         self.window.add_controller(gesture);
-
-        self.refresh_trail();
     }
 
     /// Keyboard shortcuts; only consumed while a trail exists so editor bindings stay intact.
@@ -189,86 +147,20 @@ impl AppWindow {
         });
     }
 
-    pub(super) fn refresh_trail(self: &Rc<Self>) {
-        let history = self.history.borrow();
-        let entries = history.entries();
-        let current = history.current_index();
-
-        self.set_action_enabled("go-back", history.back_index().is_some());
-        self.set_action_enabled("go-forward", history.forward_index().is_some());
-        self.set_action_enabled("go-start", current.is_some_and(|c| c > 0));
-        self.trail.root.set_visible(entries.len() > 1);
-
-        let crumbs = &self.trail.crumbs;
-        while let Some(child) = crumbs.first_child() {
-            crumbs.remove(&child);
-        }
-
-        let mut current_button = None;
-        for (index, entry) in entries.iter().enumerate() {
-            if index > 0 {
-                let sep = gtk::Image::from_icon_name("pan-end-symbolic");
-                sep.add_css_class("trail-sep");
-                crumbs.append(&sep);
-            }
-            let button = self.crumb_button(entries, index, entry, current);
-            if Some(index) == current {
-                current_button = Some(button.clone());
-            }
-            crumbs.append(&button);
-        }
-
-        // Keep the current crumb in view once the bar is laid out.
-        if let Some(button) = current_button {
-            let scroller = self.trail.scroller.clone();
-            let crumbs = crumbs.clone();
-            glib::idle_add_local_once(move || {
-                if let Some(bounds) = button.compute_bounds(&crumbs) {
-                    let x = f64::from(bounds.x());
-                    scroller
-                        .hadjustment()
-                        .clamp_page(x, x + f64::from(bounds.width()));
-                }
-            });
-        }
-    }
-
-    fn crumb_button(
-        self: &Rc<Self>,
-        entries: &[Entry],
-        index: usize,
-        entry: &Entry,
-        current: Option<usize>,
-    ) -> gtk::Button {
-        let content = gtk::Box::new(gtk::Orientation::Horizontal, 4);
-        if index == 0 {
-            content.append(&gtk::Image::from_icon_name("go-home-symbolic"));
-        }
-        let label = gtk::Label::new(Some(&crumb_label(entries, &entry.path)));
-        label.set_ellipsize(pango::EllipsizeMode::Middle);
-        label.set_max_width_chars(32);
-        content.append(&label);
-
-        let full = entry.path.display().to_string();
-        let tooltip = if index == 0 {
-            format!("Einstieg: {full}")
-        } else {
-            full
+    /// Enables back/forward/start only when they lead somewhere (greys out buttons and menu rows).
+    pub(super) fn sync_nav_actions(&self) {
+        let (back, forward, start) = {
+            let history = self.history.borrow();
+            let current = history.current_index();
+            (
+                history.back_index().is_some(),
+                history.forward_index().is_some(),
+                current.is_some_and(|c| c > 0),
+            )
         };
-        let button = gtk::Button::builder()
-            .child(&content)
-            .has_frame(false)
-            .tooltip_text(tooltip)
-            .build();
-        button.add_css_class("crumb");
-        match current {
-            Some(c) if index == c => button.add_css_class("trail-current"),
-            Some(c) if index > c => button.add_css_class("trail-ahead"),
-            _ => {}
-        }
-        let s = self.clone();
-        button.connect_clicked(move |_| s.go_to(index));
-        button
+        self.set_action_enabled("go-back", back);
+        self.set_action_enabled("go-forward", forward);
+        self.set_action_enabled("go-start", start);
     }
 
     fn set_action_enabled(&self, name: &str, enabled: bool) {
@@ -333,25 +225,10 @@ impl AppWindow {
 
     /// Non-blocking hint in the status bar; falls back to a dialog when it is hidden.
     fn notify(self: &Rc<Self>, message: &str) {
-        if self.statusbar.is_visible() {
+        if self.status.bar.is_visible() {
             self.flash_status(message);
         } else {
             self.show_error(message, "");
         }
     }
-}
-
-/// File name, or `parent/name` when another trail entry shares the file name.
-fn crumb_label(entries: &[Entry], path: &Path) -> String {
-    let name = path.file_name().unwrap_or(path.as_os_str());
-    let ambiguous = entries
-        .iter()
-        .filter(|e| e.path.file_name() == Some(name))
-        .count()
-        > 1;
-    let shown: PathBuf = match (ambiguous, path.parent().and_then(Path::file_name)) {
-        (true, Some(parent)) => Path::new(parent).join(name),
-        _ => PathBuf::from(name),
-    };
-    shown.display().to_string()
 }

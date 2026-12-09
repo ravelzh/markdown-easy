@@ -43,14 +43,6 @@ impl ViewMode {
         }
     }
 
-    pub fn index(self) -> usize {
-        match self {
-            ViewMode::Editor => 0,
-            ViewMode::Split => 1,
-            ViewMode::Viewer => 2,
-        }
-    }
-
     pub fn next(self) -> Self {
         match self {
             ViewMode::Editor => ViewMode::Split,
@@ -137,47 +129,33 @@ impl Settings {
             height: 840,
             paned: 600,
         };
-
-        let Ok(text) = std::fs::read_to_string(&settings.path) else {
-            return settings;
-        };
-        let map = parse_ini(&text);
-
-        if let Some(zoom) = map.get("zoom").and_then(|v| v.parse::<usize>().ok()) {
-            settings.zoom = zoom.min(STEPS.len() - 1);
-        }
-        settings.view = map
-            .get("view")
-            .and_then(|v| ViewMode::parse(v))
-            .or_else(|| {
-                map.get("preview").map(|v| {
-                    if parse_bool(v) {
-                        ViewMode::Split
-                    } else {
-                        ViewMode::Editor
-                    }
-                })
-            })
-            .unwrap_or(settings.view);
-        if let Some(theme) = map.get("theme").and_then(|v| ThemeMode::parse(v)) {
-            settings.theme = theme;
-        }
-        if let Some(fw) = map.get("full_width") {
-            settings.full_width = parse_bool(fw);
-        }
-        if let Some(gpu) = map.get("gpu") {
-            settings.gpu = parse_bool(gpu);
-        }
-        if let Some(w) = map.get("width").and_then(|v| v.parse::<i32>().ok()) {
-            settings.width = w.clamp(480, 8000);
-        }
-        if let Some(h) = map.get("height").and_then(|v| v.parse::<i32>().ok()) {
-            settings.height = h.clamp(360, 5000);
-        }
-        if let Some(p) = map.get("paned").and_then(|v| v.parse::<i32>().ok()) {
-            settings.paned = p.max(180);
+        if let Ok(text) = std::fs::read_to_string(&settings.path) {
+            settings.apply(&parse_ini(&text));
         }
         settings
+    }
+
+    /// Overrides defaults with valid values only; out-of-range numbers are clamped.
+    fn apply(&mut self, map: &HashMap<&str, &str>) {
+        let int = |key: &str| map.get(key).and_then(|v| v.parse::<i32>().ok());
+        if let Some(zoom) = map.get("zoom").and_then(|v| v.parse::<usize>().ok()) {
+            self.zoom = zoom.min(STEPS.len() - 1);
+        }
+        if let Some(view) = parse_view(map) {
+            self.view = view;
+        }
+        if let Some(theme) = map.get("theme").and_then(|v| ThemeMode::parse(v)) {
+            self.theme = theme;
+        }
+        if let Some(fw) = map.get("full_width") {
+            self.full_width = parse_bool(fw);
+        }
+        if let Some(gpu) = map.get("gpu") {
+            self.gpu = parse_bool(gpu);
+        }
+        self.width = int("width").map_or(self.width, |w| w.clamp(480, 8000));
+        self.height = int("height").map_or(self.height, |h| h.clamp(360, 5000));
+        self.paned = int("paned").map_or(self.paned, |p| p.max(180));
     }
 
     pub fn save(&self) {
@@ -205,6 +183,21 @@ impl Settings {
         );
         let _ = std::fs::write(&self.path, body);
     }
+}
+
+/// `view=`; falls back to the legacy `preview=` boolean.
+fn parse_view(map: &HashMap<&str, &str>) -> Option<ViewMode> {
+    map.get("view")
+        .and_then(|v| ViewMode::parse(v))
+        .or_else(|| {
+            map.get("preview").map(|v| {
+                if parse_bool(v) {
+                    ViewMode::Split
+                } else {
+                    ViewMode::Editor
+                }
+            })
+        })
 }
 
 fn parse_ini(text: &str) -> HashMap<&str, &str> {

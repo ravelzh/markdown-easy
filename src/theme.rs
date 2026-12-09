@@ -60,7 +60,8 @@ pub const APP_CSS: &str = r#"
   padding: 2px 8px;
   min-height: 0;
 }
-.trail-current { font-weight: 600; }
+.trail-current { font-weight: 600; padding: 2px 8px; }
+.trail-caption { opacity: 0.62; font-size: 90%; margin-left: 4px; }
 .trail-ahead { opacity: 0.55; }
 .trail-sep { opacity: 0.45; }
 .toc-row {

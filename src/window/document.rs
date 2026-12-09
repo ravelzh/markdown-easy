@@ -14,40 +14,22 @@ use crate::settings::ViewMode;
 impl AppWindow {
     // ------------------------------------------------------------- Documents
 
+    /// Asks before leaving unsaved edits (GNOME HIG: cancel first, Esc cancels,
+    /// the non-destructive "Speichern" is the default).
     pub(super) fn confirm_unsaved_then(self: &Rc<Self>, next: impl FnOnce(&Rc<Self>) + 'static) {
         if !self.buffer.is_modified() {
             next(self);
             return;
         }
-
-        let dialog = gtk::AlertDialog::builder()
-            .message("Nicht gespeicherte Änderungen")
-            .detail(format!(
-                "Möchten Sie die Änderungen in „{}“ vor dem Fortfahren speichern?",
-                self.suggested_name()
-            ))
-            .modal(true)
-            .build();
-        dialog.set_buttons(&["Abbrechen", "Verwerfen", "Speichern"]);
-        dialog.set_cancel_button(0);
-        dialog.set_default_button(2);
-
         let s = self.clone();
-        let next = RefCell::new(Some(next));
-        dialog.choose(
+        unsaved_dialog(&self.suggested_name()).choose(
             Some(&self.window),
             gio::Cancellable::NONE,
             move |res| match res {
-                Ok(1) => {
-                    if let Some(cb) = next.borrow_mut().take() {
-                        cb(&s);
-                    }
-                }
-                Ok(2) => {
-                    if let Some(cb) = next.borrow_mut().take() {
-                        let s2 = s.clone();
-                        s.save(false, Some(Box::new(move || cb(&s2))));
-                    }
+                Ok(DISCARD) => next(&s),
+                Ok(SAVE) => {
+                    let s2 = s.clone();
+                    s.save(false, Some(Box::new(move || next(&s2))));
                 }
                 _ => {}
             },
@@ -247,4 +229,21 @@ impl AppWindow {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| "Unbenannt.md".to_string())
     }
+}
+
+const DISCARD: i32 = 1;
+const SAVE: i32 = 2;
+
+fn unsaved_dialog(name: &str) -> gtk::AlertDialog {
+    let dialog = gtk::AlertDialog::builder()
+        .message("Änderungen speichern?")
+        .detail(format!(
+            "„{name}“ enthält ungespeicherte Änderungen. Nicht gespeicherte Änderungen gehen verloren."
+        ))
+        .modal(true)
+        .build();
+    dialog.set_buttons(&["Abbrechen", "Verwerfen", "Speichern"]);
+    dialog.set_cancel_button(0);
+    dialog.set_default_button(SAVE);
+    dialog
 }
