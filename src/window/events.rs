@@ -5,7 +5,7 @@ use std::rc::Rc;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 
-use super::AppWindow;
+use super::{AppWindow, header};
 use crate::settings::{ThemeMode, ViewMode};
 use crate::theme;
 
@@ -56,6 +56,12 @@ impl AppWindow {
             .toc
             .popover
             .connect_show(move |_| s.refresh_toc_popover());
+        for list in [&self.header.menu, &self.header.open] {
+            let window = self.window.clone();
+            let target = list.clone();
+            list.popover
+                .connect_show(move |_| header::fit_popover(&target, &window));
+        }
     }
 
     fn wire_window_events(self: &Rc<Self>) {

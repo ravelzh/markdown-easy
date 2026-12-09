@@ -7,6 +7,7 @@ use super::layout::{icon_button, set_margins};
 use crate::settings::{Settings, ViewMode};
 
 /// A popover whose content is a vertical list rebuilt on demand.
+#[derive(Clone)]
 pub(super) struct PopoverList {
     pub(super) popover: gtk::Popover,
     pub(super) list: gtk::Box,
@@ -183,9 +184,24 @@ fn toc_popover() -> PopoverList {
     PopoverList { popover, list }
 }
 
+/// The list scrolls once it is taller than `max_height` (see `fit_popover`): a popover
+/// that does not fit on screen is otherwise not shown at all.
 fn popover_list(margin: i32, spacing: i32) -> PopoverList {
     let list = gtk::Box::new(gtk::Orientation::Vertical, spacing);
     set_margins(&list, margin);
-    let popover = gtk::Popover::builder().child(&list).build();
+    let scroller = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .propagate_natural_height(true)
+        .propagate_natural_width(true)
+        .child(&list)
+        .build();
+    let popover = gtk::Popover::builder().child(&scroller).build();
     PopoverList { popover, list }
+}
+
+/// Caps a popover list at the window height minus the header bar.
+pub(super) fn fit_popover(list: &PopoverList, window: &gtk::ApplicationWindow) {
+    if let Some(scroller) = list.popover.child().and_downcast::<gtk::ScrolledWindow>() {
+        scroller.set_max_content_height((window.height() - 80).max(200));
+    }
 }
