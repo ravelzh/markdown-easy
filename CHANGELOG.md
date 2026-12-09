@@ -5,6 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Entries are generated from [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
+## [0.8.0] - 2026-12-10
+
+### Added
+
+- **nav:** open linked documents in place with history trail
+
+### Fixed
+
+- **preview:** insert base path last so paths cannot expand tokens
+- **history:** keep the starting document when the trail is capped
+- **nav:** drop stale loads and keep edits made during a read
+- **menu:** scroll long popovers so they open on small screens
+
 ## [0.7.0] - 2026-11-30
 
 ### Added

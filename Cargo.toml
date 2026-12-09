@@ -1,6 +1,6 @@
 [package]
 name = "markdown-easy"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Markdown Easy — schneller, intuitiver Markdown-Reader und Editor für Linux (GTK4 + GtkSourceView + WebKitGTK)"
