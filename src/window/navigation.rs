@@ -11,7 +11,7 @@ use gtk::{gdk, gio, glib};
 
 use super::AppWindow;
 use crate::link::DocTarget;
-use crate::markdown::slugify;
+use crate::markdown::{extract_headings, slugify};
 
 impl AppWindow {
     pub(super) fn wire_navigation(self: &Rc<Self>) {
@@ -60,11 +60,9 @@ impl AppWindow {
         self.window.add_controller(gesture);
     }
 
-    /// Keyboard shortcuts; only consumed while a trail exists so editor bindings stay intact.
+    /// Keyboard shortcuts; consumed only when the action leads somewhere, so editor
+    /// and WebView bindings keep working otherwise.
     pub(super) fn handle_nav_key(self: &Rc<Self>, key: gdk::Key, state: gdk::ModifierType) -> bool {
-        if self.history.borrow().entries().len() < 2 {
-            return false;
-        }
         let mods = state
             & (gdk::ModifierType::CONTROL_MASK
                 | gdk::ModifierType::SHIFT_MASK
@@ -79,8 +77,14 @@ impl AppWindow {
             gdk::Key::Forward if mods.is_empty() => "go-forward",
             _ => return false,
         };
-        self.activate_nav(action);
-        true
+        let enabled = self
+            .window
+            .lookup_action(action)
+            .is_some_and(|a| a.is_enabled());
+        if enabled {
+            self.activate_nav(action);
+        }
+        enabled
     }
 
     fn activate_nav(&self, action: &str) {
@@ -91,6 +95,7 @@ impl AppWindow {
     fn follow_link(self: &Rc<Self>, target: DocTarget) {
         let DocTarget { path, fragment } = target;
         if self.path.borrow().as_deref() == Some(path.as_path()) {
+            self.cancel_pending_load();
             if let Some(fragment) = fragment {
                 self.reveal_fragment(&fragment);
             }
@@ -121,6 +126,8 @@ impl AppWindow {
         let path = {
             let history = self.history.borrow();
             if history.current_index() == Some(index) {
+                // Already here: drop a slower load of another entry that is still running.
+                self.cancel_pending_load();
                 return;
             }
             match history.get(index) {
@@ -212,7 +219,8 @@ impl AppWindow {
     fn reveal_fragment(&self, fragment: &str) {
         self.refresh_preview();
         let slug = slugify(fragment);
-        let headings = self.preview.headings();
+        // From the buffer, not the preview: the preview skips very large documents.
+        let headings = extract_headings(&self.current_text());
         let heading = headings
             .iter()
             .find(|h| h.id == fragment)

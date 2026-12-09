@@ -25,7 +25,10 @@ impl AppWindow {
 
     fn wire_buffer_events(self: &Rc<Self>) {
         let s = self.clone();
-        self.buffer.connect_changed(move |_| s.schedule_preview());
+        self.buffer.connect_changed(move |_| {
+            s.edit_seq.set(s.edit_seq.get().wrapping_add(1));
+            s.schedule_preview();
+        });
         let s = self.clone();
         self.buffer
             .connect_modified_changed(move |_| s.update_chrome());

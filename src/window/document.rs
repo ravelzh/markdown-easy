@@ -87,9 +87,15 @@ impl AppWindow {
         path: PathBuf,
         on_loaded: impl FnOnce(&Rc<Self>) + 'static,
     ) {
+        let ticket = self.cancel_pending_load();
+        let edits = self.edit_seq.get();
         let target = path.clone();
         let s = self.clone();
         read_file_async(target, move |result| match result {
+            _ if s.load_seq.get() != ticket => {}
+            Ok(_) if s.edit_seq.get() != edits => {
+                s.flash_status("Öffnen abgebrochen: Dokument wurde währenddessen bearbeitet");
+            }
             Ok(text) => {
                 s.set_text(&text, true);
                 s.preview.set_base_uri(base_uri(&path));
@@ -105,6 +111,13 @@ impl AppWindow {
                 &error.to_string(),
             ),
         });
+    }
+
+    /// Invalidates any read still in flight; returns the new ticket.
+    pub(super) fn cancel_pending_load(&self) -> u64 {
+        let ticket = self.load_seq.get().wrapping_add(1);
+        self.load_seq.set(ticket);
+        ticket
     }
 
     pub(super) fn install_watcher(self: &Rc<Self>, path: &std::path::Path) {

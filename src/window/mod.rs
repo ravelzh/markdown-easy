@@ -59,6 +59,10 @@ pub struct AppWindow {
     /// Set while widgets are updated programmatically, so their handlers ignore it.
     syncing_widgets: Cell<bool>,
     closing: Cell<bool>,
+    /// Bumped per `load()`; a finished read with an older ticket is dropped.
+    load_seq: Cell<u64>,
+    /// Bumped on every buffer change; detects edits made while a read was running.
+    edit_seq: Cell<u64>,
 }
 
 pub fn present(app: &gtk::Application, path: Option<PathBuf>) {
@@ -124,6 +128,8 @@ impl AppWindow {
             preview_pending: Cell::default(),
             syncing_widgets: Cell::default(),
             closing: Cell::default(),
+            load_seq: Cell::default(),
+            edit_seq: Cell::default(),
         });
         win.init();
         win
