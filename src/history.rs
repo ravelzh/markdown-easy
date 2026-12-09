@@ -77,7 +77,8 @@ impl History {
         self.entries.truncate(self.current + 1);
         self.entries.push(Entry::new(path));
         if self.entries.len() > MAX_ENTRIES {
-            self.entries.remove(0);
+            // Drop the oldest hop, never the starting document.
+            self.entries.remove(1);
         }
         self.current = self.entries.len() - 1;
         self.current
@@ -219,6 +220,7 @@ mod tests {
         }
         assert_eq!(h.entries().len(), MAX_ENTRIES);
         assert_eq!(h.current_index(), Some(MAX_ENTRIES - 1));
+        assert_eq!(h.get(0).unwrap().path, p("start"));
     }
 
     #[test]
