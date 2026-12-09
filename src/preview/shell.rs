@@ -10,10 +10,11 @@ pub(super) fn shell_html(css: &str, base_uri: &str, full_width: bool) -> String 
     let nonce = generate_csp_nonce();
     SHELL
         .replace("$SCRIPT$", SCRIPT)
-        .replace("$BASE$", base_uri)
         .replace("$CSS$", css)
         .replace("$BODY_CLASS$", body_class)
         .replace("$NONCE$", &nonce)
+        // Last: file paths may contain `$` (GIO does not escape it) and must not expand tokens.
+        .replace("$BASE$", base_uri)
 }
 
 fn generate_csp_nonce() -> String {
@@ -71,6 +72,13 @@ pub(super) fn style(dark: bool, background: &str, foreground: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_path_with_token_names_is_inserted_verbatim() {
+        let base = "file:///tmp/$CSS$/$NONCE$/";
+        let html = shell_html("p{}", base, false);
+        assert!(html.contains(&format!("<base href=\"{base}\">")));
+    }
 
     #[test]
     fn shell_script_runs_only_via_nonce() {
