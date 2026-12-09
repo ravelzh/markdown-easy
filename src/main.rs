@@ -4,7 +4,9 @@
 
 #[allow(unsafe_code)]
 mod gpu;
+mod history;
 mod io;
+mod link;
 mod markdown;
 mod preview;
 mod settings;
@@ -91,6 +93,7 @@ fn print_help() {
            F7, Ctrl+Shift+O Gliederung (Inhaltsverzeichnis)\n  \
            F11              Vollbild umschalten\n  \
            Ctrl+F / Ctrl+H  Suchen / Ersetzen\n  \
+           Alt+← / Alt+→    Zurück / Vor in verlinkten Dokumenten (Alt+Pos1: Einstieg)\n  \
            Ctrl+P           Drucken / als PDF exportieren",
         name = APP_NAME,
         ver = env!("CARGO_PKG_VERSION"),

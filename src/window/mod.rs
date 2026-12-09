@@ -1,4 +1,9 @@
-//! Main window: preview, editor, search, TOC, and fullscreen.
+//! Main window: layout, actions, view modes, theme, status. Features live in submodules.
+
+mod document;
+mod menu;
+mod navigation;
+mod search;
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -10,15 +15,14 @@ use gtk::prelude::*;
 use gtk::{gdk, gio, glib, pango};
 use sourceview5::prelude::*;
 
-use crate::io::{
-    FileWatcher, SUPPORTED_PATTERNS, base_uri, is_markdown_path, mark_recent, read_file_async,
-    recent_files, write_file_async,
-};
+use crate::history::History;
+use crate::io::FileWatcher;
 use crate::markdown::{DocStats, PREVIEW_LIMIT_CHARS};
 use crate::preview::Preview;
 use crate::settings::{Settings, ThemeMode, ViewMode};
 use crate::theme;
 use crate::zoom::Zoom;
+use navigation::TrailBar;
 
 pub struct AppWindow {
     window: gtk::ApplicationWindow,
@@ -69,6 +73,8 @@ pub struct AppWindow {
     preview_pending: Cell<bool>,
     syncing_widgets: Cell<bool>,
     closing: Cell<bool>,
+    history: RefCell<History>,
+    trail: TrailBar,
 }
 
 pub fn present(app: &gtk::Application, path: Option<PathBuf>) {
@@ -351,7 +357,9 @@ impl AppWindow {
         statusbar.append(&status_path);
         statusbar.append(&status_stats);
 
+        let trail = TrailBar::new();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&trail.root);
         root.append(&search_bar);
         root.append(&paned);
         root.append(&statusbar);
@@ -426,10 +434,13 @@ impl AppWindow {
             preview_pending: Cell::new(false),
             syncing_widgets: Cell::new(false),
             closing: Cell::new(false),
+            history: RefCell::new(History::default()),
+            trail,
         });
 
         win.wire_actions();
         win.wire_events();
+        win.wire_navigation();
         win.build_menu();
         win.apply_gtk_theme(initial_theme);
         win.preview.set_zoom(win.zoom.percent());
@@ -569,11 +580,15 @@ impl AppWindow {
         });
 
         // Escape closes search first; in fullscreen viewer mode it exits fullscreen.
+        // Capture phase so link navigation keys win over editor/WebView bindings.
         let key_ctl = gtk::EventControllerKey::new();
         key_ctl.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
             let s = self.clone();
-            key_ctl.connect_key_pressed(move |_, key, _, _| {
+            key_ctl.connect_key_pressed(move |_, key, _, state| {
+                if s.handle_nav_key(key, state) {
+                    return glib::Propagation::Stop;
+                }
                 if key == gdk::Key::Escape {
                     if s.search_bar.is_visible() {
                         s.hide_search();
@@ -588,13 +603,6 @@ impl AppWindow {
             });
         }
         self.window.add_controller(key_ctl);
-
-        {
-            let s = self.clone();
-            self.preview.connect_open_file(move |target| {
-                s.confirm_unsaved_then(move |w| w.load_path(target))
-            });
-        }
 
         {
             let s = self.clone();
@@ -781,60 +789,6 @@ impl AppWindow {
         self.width_toggle.set_visible(mode.shows_preview());
         self.unfullscreen_button.set_visible(fullscreen);
         self.statusbar.set_visible(!fullscreen);
-    }
-
-    // ------------------------------------------------------- Outline (TOC)
-
-    fn refresh_toc_popover(self: &Rc<Self>) {
-        while let Some(child) = self.toc_list.first_child() {
-            self.toc_list.remove(&child);
-        }
-
-        let heading_label = gtk::Label::new(Some("Gliederung"));
-        heading_label.add_css_class("popover-heading");
-        heading_label.set_xalign(0.0);
-        self.toc_list.append(&heading_label);
-
-        for item in self.preview.headings().into_iter().filter(|h| h.level <= 4) {
-            let label = gtk::Label::new(Some(&item.title));
-            label.set_xalign(0.0);
-            label.set_ellipsize(pango::EllipsizeMode::End);
-            label.set_max_width_chars(46);
-
-            let button = gtk::Button::builder()
-                .child(&label)
-                .has_frame(false)
-                .build();
-            button.add_css_class("toc-row");
-            button.add_css_class(match item.level {
-                1 => "toc-h1",
-                2 => "toc-h2",
-                3 => "toc-h3",
-                _ => "toc-h4",
-            });
-
-            let s = self.clone();
-            let popover = self.toc_popover.clone();
-            button.connect_clicked(move |_| {
-                popover.popdown();
-                s.jump_to_heading(&item.id, item.line);
-            });
-            self.toc_list.append(&button);
-        }
-    }
-
-    fn jump_to_heading(&self, id: &str, line: usize) {
-        // Move editor cursor to heading so switching modes lands at the same spot.
-        let zero_based = line.saturating_sub(1) as i32;
-        if let Some(mut iter) = self.buffer.iter_at_line(zero_based) {
-            self.buffer.place_cursor(&iter);
-            if self.mode.get().shows_editor() {
-                self.view.scroll_to_iter(&mut iter, 0.12, false, 0.0, 0.0);
-            }
-        }
-        if self.mode.get().shows_preview() {
-            self.preview.scroll_to_heading(id);
-        }
     }
 
     // ------------------------------------------------------------- Theme & GPU
@@ -1030,222 +984,6 @@ impl AppWindow {
         });
     }
 
-    // ------------------------------------------------------------- Documents
-
-    fn confirm_unsaved_then(self: &Rc<Self>, next: impl FnOnce(&Rc<Self>) + 'static) {
-        if !self.buffer.is_modified() {
-            next(self);
-            return;
-        }
-
-        let dialog = gtk::AlertDialog::builder()
-            .message("Nicht gespeicherte Änderungen")
-            .detail(format!(
-                "Möchten Sie die Änderungen in „{}“ vor dem Fortfahren speichern?",
-                self.suggested_name()
-            ))
-            .modal(true)
-            .build();
-        dialog.set_buttons(&["Abbrechen", "Verwerfen", "Speichern"]);
-        dialog.set_cancel_button(0);
-        dialog.set_default_button(2);
-
-        let s = self.clone();
-        let next = RefCell::new(Some(next));
-        dialog.choose(
-            Some(&self.window),
-            gio::Cancellable::NONE,
-            move |res| match res {
-                Ok(1) => {
-                    if let Some(cb) = next.borrow_mut().take() {
-                        cb(&s);
-                    }
-                }
-                Ok(2) => {
-                    if let Some(cb) = next.borrow_mut().take() {
-                        let s2 = s.clone();
-                        s.save(false, Some(Box::new(move || cb(&s2))));
-                    }
-                }
-                _ => {}
-            },
-        );
-    }
-
-    fn open_dialog(self: &Rc<Self>) {
-        let dialog = gtk::FileDialog::builder()
-            .title("Markdown-Datei öffnen")
-            .build();
-
-        let filters = gio::ListStore::new::<gtk::FileFilter>();
-        let markdown = gtk::FileFilter::new();
-        markdown.set_name(Some("Markdown & Text"));
-        for pattern in SUPPORTED_PATTERNS {
-            markdown.add_pattern(pattern);
-        }
-        filters.append(&markdown);
-
-        let all = gtk::FileFilter::new();
-        all.set_name(Some("Alle Dateien"));
-        all.add_pattern("*");
-        filters.append(&all);
-
-        dialog.set_filters(Some(&filters));
-        dialog.set_default_filter(Some(&markdown));
-
-        let s = self.clone();
-        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |result| {
-            if let Ok(file) = result {
-                match file.path() {
-                    Some(path) => s.confirm_unsaved_then(move |w| w.load_path(path)),
-                    None => s.show_error(
-                        "Nicht unterstützt",
-                        "Nur lokale Dateipfade werden unterstützt.",
-                    ),
-                }
-            }
-        });
-    }
-
-    fn load_path(self: &Rc<Self>, path: PathBuf) {
-        let target = path.clone();
-        let s = self.clone();
-        read_file_async(target, move |result| match result {
-            Ok(text) => {
-                s.set_text(&text, true);
-                s.preview.set_base_uri(base_uri(&path));
-                mark_recent(&path);
-                *s.path.borrow_mut() = Some(path.clone());
-                s.install_watcher(&path);
-                s.update_chrome();
-                s.update_status();
-            }
-            Err(error) => s.show_error(
-                &format!("Konnte {} nicht öffnen", path.display()),
-                &error.to_string(),
-            ),
-        });
-    }
-
-    fn install_watcher(self: &Rc<Self>, path: &std::path::Path) {
-        let weak = Rc::downgrade(self);
-        self.watcher.watch(path, move |changed_path| {
-            let Some(s) = weak.upgrade() else {
-                return;
-            };
-            // Never silently overwrite unsaved local edits.
-            if s.buffer.is_modified() {
-                s.flash_status("Datei wurde extern geändert (lokale Änderungen behalten)");
-                return;
-            }
-            let s2 = s.clone();
-            read_file_async(changed_path, move |res| {
-                if let Ok(disk_text) = res
-                    && !s2.buffer.is_modified()
-                    && disk_text != s2.current_text()
-                {
-                    s2.set_text(&disk_text, false);
-                    s2.flash_status("Automatisch aktualisiert");
-                }
-            });
-        });
-    }
-
-    fn set_text(&self, text: &str, reset_cursor: bool) {
-        let saved_offset = self.buffer.iter_at_mark(&self.buffer.get_insert()).offset();
-        self.buffer.set_text(text);
-        self.buffer.set_modified(false);
-        self.buffer.set_enable_undo(false);
-        self.buffer.set_enable_undo(true);
-        if reset_cursor {
-            self.buffer.place_cursor(&self.buffer.start_iter());
-        } else {
-            let clamped = saved_offset.min(self.buffer.char_count());
-            let iter = self.buffer.iter_at_offset(clamped);
-            self.buffer.place_cursor(&iter);
-        }
-    }
-
-    fn current_text(&self) -> String {
-        self.buffer
-            .text(&self.buffer.start_iter(), &self.buffer.end_iter(), true)
-            .to_string()
-    }
-
-    fn new_document(self: &Rc<Self>) {
-        self.confirm_unsaved_then(|s| s.reset());
-    }
-
-    fn reset(self: &Rc<Self>) {
-        self.watcher.clear();
-        self.set_text("", true);
-        *self.path.borrow_mut() = None;
-        self.preview.set_base_uri(None);
-        self.set_view_mode(ViewMode::Editor, false);
-        self.update_chrome();
-        self.update_status();
-    }
-
-    fn save(self: &Rc<Self>, save_as: bool, after_save: Option<Box<dyn FnOnce()>>) {
-        let existing = self.path.borrow().clone();
-        match (existing, save_as) {
-            (Some(path), false) => self.write_to(path, after_save),
-            _ => {
-                let dialog = gtk::FileDialog::builder()
-                    .title("Speichern unter")
-                    .initial_name(self.suggested_name())
-                    .build();
-
-                let s = self.clone();
-                let after = RefCell::new(after_save);
-                dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
-                    if let Ok(file) = result {
-                        match file.path() {
-                            Some(path) => s.write_to(path, after.borrow_mut().take()),
-                            None => s.show_error(
-                                "Nicht unterstützt",
-                                "Nur lokale Dateipfade werden unterstützt.",
-                            ),
-                        }
-                    }
-                });
-            }
-        }
-    }
-
-    fn write_to(self: &Rc<Self>, path: PathBuf, after_save: Option<Box<dyn FnOnce()>>) {
-        let data = self.current_text().into_bytes();
-        let target = path.clone();
-        let s = self.clone();
-        write_file_async(target, data, move |result| match result {
-            Ok(()) => {
-                s.preview.set_base_uri(base_uri(&path));
-                mark_recent(&path);
-                *s.path.borrow_mut() = Some(path.clone());
-                s.install_watcher(&path);
-                s.buffer.set_modified(false);
-                s.update_chrome();
-                s.update_status();
-                if let Some(done) = after_save {
-                    done();
-                }
-            }
-            Err(error) => s.show_error(
-                &format!("Speichern fehlgeschlagen: {}", path.display()),
-                &error.to_string(),
-            ),
-        });
-    }
-
-    fn suggested_name(&self) -> String {
-        self.path
-            .borrow()
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Unbenannt.md".to_string())
-    }
-
     // ------------------------------------------------------------- Preview
 
     fn schedule_preview(self: &Rc<Self>) {
@@ -1280,380 +1018,6 @@ impl AppWindow {
         }
         let has_headings = !self.preview.headings().is_empty();
         self.toc_button.set_visible(has_headings);
-    }
-
-    // ----------------------------------------------------- Search & replace
-
-    fn show_search(self: &Rc<Self>, with_replace: bool) {
-        // Replace mutates source -> switch to split view if needed.
-        if with_replace && !self.mode.get().shows_editor() {
-            self.set_view_mode(ViewMode::Split, false);
-        }
-
-        self.search_bar.set_visible(true);
-        self.replace_row
-            .set_visible(with_replace && self.mode.get().shows_editor());
-        self.syncing_widgets.set(true);
-        self.search_toggle.set_active(true);
-        self.syncing_widgets.set(false);
-        self.search_entry.grab_focus();
-
-        if self.search_entry.text().is_empty() && self.mode.get().shows_editor() {
-            let selection = self
-                .buffer
-                .selection_bounds()
-                .map(|(start, end)| self.buffer.text(&start, &end, true).to_string());
-            if let Some(sel) = selection.filter(|s| !s.is_empty() && !s.contains('\n')) {
-                self.search_entry.set_text(&sel);
-            }
-        }
-        self.apply_search_text();
-    }
-
-    fn hide_search(&self) {
-        self.search_bar.set_visible(false);
-        self.syncing_widgets.set(true);
-        self.search_toggle.set_active(false);
-        self.syncing_widgets.set(false);
-        self.search_settings.set_search_text(Some(""));
-        self.preview.search_finish();
-        self.match_label.set_text("");
-
-        if self.mode.get().shows_editor() {
-            self.view.grab_focus();
-        } else {
-            self.preview.widget().grab_focus();
-        }
-    }
-
-    fn apply_search_text(&self) {
-        let query = self.search_entry.text().to_string();
-        if self.mode.get().shows_editor() {
-            self.search_settings.set_search_text(Some(query.as_str()));
-            self.update_editor_match_label();
-            if !query.is_empty() {
-                self.find_step(true);
-            }
-        } else {
-            self.preview.search(&query, self.case_toggle.is_active());
-        }
-    }
-
-    fn update_editor_match_label(&self) {
-        let query = self
-            .search_settings
-            .search_text()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if query.is_empty() {
-            self.set_match_count_text(None);
-        } else {
-            let count = self.search_context.occurrences_count();
-            self.set_match_count_text((count >= 0).then_some(count));
-        }
-    }
-
-    fn set_match_count_text(&self, count: Option<i32>) {
-        let label = match count {
-            None => String::new(),
-            Some(0) => "keine Treffer".to_string(),
-            Some(1) => "1 Treffer".to_string(),
-            Some(n) => format!("{n} Treffer"),
-        };
-        self.match_label.set_text(&label);
-    }
-
-    fn find_step(&self, forward: bool) {
-        if !self.mode.get().shows_editor() {
-            if forward {
-                self.preview.search_next();
-            } else {
-                self.preview.search_prev();
-            }
-            return;
-        }
-
-        let query = self
-            .search_settings
-            .search_text()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
-        if query.is_empty() {
-            return;
-        }
-
-        // Continue from end (forward) or start (backward) of current selection.
-        let anchor = match self.buffer.selection_bounds() {
-            Some((start, end)) => {
-                if forward {
-                    end
-                } else {
-                    start
-                }
-            }
-            None => self.buffer.iter_at_mark(&self.buffer.get_insert()),
-        };
-
-        let found = if forward {
-            self.search_context.forward(&anchor)
-        } else {
-            self.search_context.backward(&anchor)
-        };
-        if let Some((mut start, end, _wrapped)) = found {
-            self.buffer.select_range(&start, &end);
-            self.view.scroll_to_iter(&mut start, 0.15, false, 0.0, 0.0);
-        }
-    }
-
-    fn replace_current(&self) {
-        if !self.mode.get().shows_editor() {
-            return;
-        }
-        let Some((mut start, mut end)) = self.buffer.selection_bounds() else {
-            self.find_step(true);
-            return;
-        };
-        let replacement = self.replace_entry.text().to_string();
-        if self
-            .search_context
-            .replace(&mut start, &mut end, &replacement)
-            .is_ok()
-        {
-            self.buffer.select_range(&start, &end);
-            self.update_editor_match_label();
-            self.find_step(true);
-        }
-    }
-
-    fn replace_all(&self) {
-        if !self.mode.get().shows_editor() {
-            return;
-        }
-        let replacement = self.replace_entry.text().to_string();
-        if self.search_context.replace_all(&replacement).is_ok() {
-            self.update_editor_match_label();
-        }
-    }
-
-    // --------------------------------------------------- Popovers & menu
-
-    fn refresh_open_popover(self: &Rc<Self>) {
-        while let Some(child) = self.open_list.first_child() {
-            self.open_list.remove(&child);
-        }
-
-        let open_item = gtk::Button::builder()
-            .label("Datei öffnen…")
-            .has_frame(false)
-            .halign(gtk::Align::Start)
-            .action_name("win.open")
-            .build();
-        {
-            let popover = self.open_popover.clone();
-            open_item.connect_clicked(move |_| popover.popdown());
-        }
-        self.open_list.append(&open_item);
-
-        let recents = recent_files(8);
-        if recents.is_empty() {
-            return;
-        }
-
-        self.open_list
-            .append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        let heading = gtk::Label::new(Some("Zuletzt geöffnet"));
-        heading.add_css_class("popover-heading");
-        heading.set_xalign(0.0);
-        self.open_list.append(&heading);
-
-        for (name, path) in recents {
-            if !is_markdown_path(&path) {
-                continue;
-            }
-            let button = gtk::Button::builder()
-                .label(&name)
-                .has_frame(false)
-                .halign(gtk::Align::Start)
-                .tooltip_text(path.display().to_string())
-                .build();
-            let s = self.clone();
-            let popover = self.open_popover.clone();
-            button.connect_clicked(move |_| {
-                popover.popdown();
-                let target = path.clone();
-                s.confirm_unsaved_then(move |w| w.load_path(target));
-            });
-            self.open_list.append(&button);
-        }
-    }
-
-    fn build_menu(self: &Rc<Self>) {
-        let list = &self.menu_list;
-        while let Some(child) = list.first_child() {
-            list.remove(&child);
-        }
-
-        let tools = gtk::Box::new(gtk::Orientation::Horizontal, 12);
-        tools.add_css_class("menu-tools");
-        tools.set_margin_bottom(6);
-
-        let stepper = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        stepper.add_css_class("linked");
-
-        let zoom_out = gtk::Button::builder()
-            .label("−")
-            .tooltip_text("Verkleinern (Ctrl+-)")
-            .width_request(38)
-            .action_name("win.zoom-out")
-            .build();
-        let zoom_button = gtk::Button::builder()
-            .label(format!("{} %", self.zoom.percent()))
-            .tooltip_text("Zoom auf 100 % zurücksetzen (Ctrl+0)")
-            .width_request(66)
-            .action_name("win.zoom-reset")
-            .build();
-        let zoom_in = gtk::Button::builder()
-            .label("+")
-            .tooltip_text("Vergrößern (Ctrl++)")
-            .width_request(38)
-            .action_name("win.zoom-in")
-            .build();
-
-        stepper.append(&zoom_out);
-        stepper.append(&zoom_button);
-        stepper.append(&zoom_in);
-        *self.zoom_button.borrow_mut() = zoom_button;
-        tools.append(&stepper);
-
-        let theme_row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        theme_row.add_css_class("linked");
-        theme_row.set_halign(gtk::Align::End);
-        theme_row.set_hexpand(true);
-
-        let mut theme_buttons: Vec<gtk::ToggleButton> = Vec::with_capacity(3);
-        for mode in ThemeMode::ALL {
-            let button = gtk::ToggleButton::builder()
-                .icon_name(mode.icon())
-                .tooltip_text(mode.label())
-                .active(mode == self.theme_mode.get())
-                .width_request(40)
-                .build();
-            if let Some(first) = theme_buttons.first() {
-                button.set_group(Some(first));
-            }
-            let s = self.clone();
-            button.connect_toggled(move |btn| {
-                if !s.syncing_widgets.get() && btn.is_active() && s.theme_mode.get() != mode {
-                    s.set_theme_mode(mode);
-                }
-            });
-            theme_row.append(&button);
-            theme_buttons.push(button);
-        }
-        tools.append(&theme_row);
-        *self.theme_buttons.borrow_mut() = theme_buttons;
-        list.append(&tools);
-
-        let width_switch = gtk::Switch::builder()
-            .active(self.preview.is_full_width())
-            .valign(gtk::Align::Center)
-            .tooltip_text(
-                "Nutzt die gesamte Fenster-/Vollbildbreite z. B. für breite Tabellen (F8)",
-            )
-            .build();
-        {
-            let s = self.clone();
-            width_switch.connect_active_notify(move |sw| {
-                if !s.syncing_widgets.get() {
-                    s.set_full_width(sw.is_active());
-                }
-            });
-        }
-        list.append(&switch_row(
-            "Volle Seitenbreite",
-            "Ideal für große Tabellen im Vollbild (F8)",
-            &width_switch,
-        ));
-        *self.width_switch.borrow_mut() = width_switch;
-
-        let gpu_tooltip = match crate::gpu::fallback_reason() {
-            Some(reason) => format!("Automatisch aus: {reason}"),
-            None => "WebKit sofort wirksam, GTK-Renderer nach Neustart".to_string(),
-        };
-        let gpu_switch = gtk::Switch::builder()
-            .active(self.settings.borrow().gpu)
-            .valign(gtk::Align::Center)
-            .tooltip_text(&gpu_tooltip)
-            .build();
-        {
-            let s = self.clone();
-            gpu_switch.connect_active_notify(move |sw| s.set_gpu(sw.is_active()));
-        }
-        list.append(&switch_row("GPU-Beschleunigung", &gpu_tooltip, &gpu_switch));
-        if let Some(reason) = crate::gpu::fallback_reason() {
-            let note = gtk::Label::new(Some(&format!("Automatisch aus: {reason}")));
-            note.set_xalign(0.0);
-            note.set_wrap(true);
-            note.set_max_width_chars(30);
-            note.add_css_class("dim-label");
-            note.add_css_class("caption");
-            note.set_margin_start(10);
-            note.set_margin_end(10);
-            note.set_margin_bottom(4);
-            list.append(&note);
-        }
-
-        let groups: [&[(&str, &str, &str)]; 3] = [
-            &[
-                ("Neu", "Ctrl+N", "new"),
-                ("Öffnen…", "Ctrl+O", "open"),
-                ("Speichern", "Ctrl+S", "save"),
-                ("Speichern unter…", "Ctrl+Shift+S", "save-as"),
-                ("Drucken / PDF…", "Ctrl+P", "print"),
-            ],
-            &[
-                ("Gliederung", "F7", "toc"),
-                ("Suchen…", "Ctrl+F", "find"),
-                ("Ersetzen…", "Ctrl+H", "find-replace"),
-            ],
-            &[
-                ("Vollbild", "F11", "toggle-fullscreen"),
-                ("Beenden", "Ctrl+Q", "quit"),
-            ],
-        ];
-
-        for group in groups {
-            list.append(&menu_separator());
-            for (label, accel, action) in group {
-                list.append(&self.menu_entry(label, accel, action));
-            }
-        }
-    }
-
-    fn menu_entry(self: &Rc<Self>, label: &str, accel: &str, action: &str) -> gtk::Button {
-        let row = gtk::Box::new(gtk::Orientation::Horizontal, 24);
-        let text = gtk::Label::new(Some(label));
-        text.set_xalign(0.0);
-        text.set_hexpand(true);
-        row.append(&text);
-
-        let hint = gtk::Label::new(Some(accel));
-        hint.add_css_class("menu-accel");
-        row.append(&hint);
-
-        let button = gtk::Button::builder().child(&row).has_frame(false).build();
-        button.add_css_class("menu-row");
-
-        let s = self.clone();
-        let popover = self.menu_popover.clone();
-        let action = action.to_string();
-        button.connect_clicked(move |_| {
-            popover.popdown();
-            if let Some(act) = s.window.lookup_action(&action) {
-                act.activate(None);
-            }
-        });
-        button
     }
 
     // ------------------------------------------------------------- Status & persistence
@@ -1737,26 +1101,6 @@ impl AppWindow {
         }
         settings.save();
     }
-}
-
-// ------------------------------------------------------------- Helpers
-
-fn switch_row(label_text: &str, tooltip: &str, switch: &gtk::Switch) -> gtk::Box {
-    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    row.add_css_class("menu-switch-row");
-    let label = gtk::Label::new(Some(label_text));
-    label.set_xalign(0.0);
-    label.set_hexpand(true);
-    label.set_tooltip_text(Some(tooltip));
-    row.append(&label);
-    row.append(switch);
-    row
-}
-
-fn menu_separator() -> gtk::Separator {
-    let separator = gtk::Separator::new(gtk::Orientation::Horizontal);
-    separator.add_css_class("menu-sep");
-    separator
 }
 
 fn set_prefer_dark(settings: &gtk::Settings, dark: bool) {

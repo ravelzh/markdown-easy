@@ -52,6 +52,17 @@ pub const APP_CSS: &str = r#"
   min-height: 1px;
   margin: 5px 2px;
 }
+.trail-bar {
+  padding: 3px 8px;
+  border-bottom: 1px solid alpha(currentColor, 0.10);
+}
+.trail-bar .crumb {
+  padding: 2px 8px;
+  min-height: 0;
+}
+.trail-current { font-weight: 600; }
+.trail-ahead { opacity: 0.55; }
+.trail-sep { opacity: 0.45; }
 .toc-row {
   padding: 4px 8px;
 }

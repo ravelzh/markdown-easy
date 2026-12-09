@@ -4,15 +4,15 @@
 //! Loads the HTML shell once and patches changed top-level blocks (`div.md-block`) via JS.
 
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk::prelude::*;
 use webkit6::prelude::*;
 
+use crate::link::{DocTarget, Link, classify};
 use crate::markdown::{BlockHtml, Heading, extract_headings, render};
 
-type FileCallback = Rc<RefCell<Option<Box<dyn Fn(PathBuf)>>>>;
+type LinkCallback = Rc<RefCell<Option<Box<dyn Fn(DocTarget)>>>>;
 type SearchCountCallback = Rc<RefCell<Option<Box<dyn Fn(Option<u32>)>>>>;
 
 struct WebInner {
@@ -38,7 +38,7 @@ pub struct Preview {
     zoom: Cell<i32>,
     full_width: Cell<bool>,
     gpu: Cell<bool>,
-    on_open_file: FileCallback,
+    on_open_link: LinkCallback,
     on_search_count: SearchCountCallback,
 }
 
@@ -60,7 +60,7 @@ impl Preview {
             zoom: Cell::new(100),
             full_width: Cell::new(full_width),
             gpu: Cell::new(gpu),
-            on_open_file: Rc::new(RefCell::new(None)),
+            on_open_link: Rc::new(RefCell::new(None)),
             on_search_count: Rc::new(RefCell::new(None)),
         }
     }
@@ -69,8 +69,8 @@ impl Preview {
         self.container.clone().upcast()
     }
 
-    pub fn connect_open_file(&self, callback: impl Fn(PathBuf) + 'static) {
-        *self.on_open_file.borrow_mut() = Some(Box::new(callback));
+    pub fn connect_open_link(&self, callback: impl Fn(DocTarget) + 'static) {
+        *self.on_open_link.borrow_mut() = Some(Box::new(callback));
     }
 
     pub fn connect_search_count(&self, callback: impl Fn(Option<u32>) + 'static) {
@@ -261,7 +261,7 @@ impl Preview {
             self.full_width.get(),
             self.gpu.get(),
             self.zoom.get(),
-            self.on_open_file.clone(),
+            self.on_open_link.clone(),
             self.on_search_count.clone(),
         );
         self.container.append(&inner.view);
@@ -280,7 +280,7 @@ impl WebInner {
         full_width: bool,
         gpu: bool,
         zoom_percent: i32,
-        on_open_file: FileCallback,
+        on_open_link: LinkCallback,
         on_search_count: SearchCountCallback,
     ) -> Rc<Self> {
         let view = webkit6::WebView::new();
@@ -360,10 +360,7 @@ impl WebInner {
             }
         });
 
-        // Intercept user navigation so WebKit never leaves the shell page:
-        // - http/https/mailto -> system browser
-        // - local .md/.txt   -> open in Markdown Easy
-        // - other files      -> system default app
+        // Intercept user navigation; routing rules live in `link::classify`.
         inner.view.connect_decide_policy(move |_, decision, kind| {
             if kind != webkit6::PolicyDecisionType::NavigationAction {
                 return false;
@@ -381,40 +378,23 @@ impl WebInner {
                 return false;
             };
 
-            if uri.starts_with("http://")
-                || uri.starts_with("https://")
-                || uri.starts_with("mailto:")
-            {
-                let _ = gtk::gio::AppInfo::launch_default_for_uri(
-                    &uri,
-                    gtk::gio::AppLaunchContext::NONE,
-                );
-                decision.ignore();
-                return true;
-            }
-
-            if uri.starts_with("file://") {
-                // Anchor jumps are handled in JS; ignore here for safety.
-                let clean_uri = uri.split('#').next().unwrap_or(&uri);
-                if let Some(path) = gtk::gio::File::for_uri(clean_uri).path()
-                    && path.is_file()
-                {
-                    if is_markdown_or_text(&path) {
-                        if let Some(cb) = on_open_file.borrow().as_ref() {
-                            cb(path);
-                        }
-                    } else {
-                        let _ = gtk::gio::AppInfo::launch_default_for_uri(
-                            clean_uri,
-                            gtk::gio::AppLaunchContext::NONE,
-                        );
+            match classify(&uri) {
+                Link::External(uri) | Link::OtherFile(uri) => {
+                    let _ = gtk::gio::AppInfo::launch_default_for_uri(
+                        &uri,
+                        gtk::gio::AppLaunchContext::NONE,
+                    );
+                }
+                Link::Document(target) => {
+                    if let Some(cb) = on_open_link.borrow().as_ref() {
+                        cb(target);
                     }
                 }
-                decision.ignore();
-                return true;
+                Link::Ignore => {}
             }
-
-            false
+            // User navigation never leaves the shell page.
+            decision.ignore();
+            true
         });
 
         let shell = shell_html(
@@ -499,17 +479,6 @@ impl WebInner {
             },
         );
     }
-}
-
-fn is_markdown_or_text(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "md" | "markdown" | "mdown" | "mkd" | "txt"
-            )
-        })
 }
 
 fn default_palette(dark: bool) -> (&'static str, &'static str) {
