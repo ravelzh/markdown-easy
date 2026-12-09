@@ -1,0 +1,274 @@
+:root {
+  --content-max: 800px;
+  --pad-x: clamp(20px, 4vw, 48px);
+}
+body.full-width {
+  --content-max: 100%;
+}
+* { box-sizing: border-box; }
+html { scroll-padding-top: 20px; }
+html, body {
+  margin: 0;
+  padding: 0;
+  background: $BG$;
+  color: $FG$;
+}
+body {
+  font-family: system-ui, -apple-system, "Inter", "Noto Sans", "Ubuntu", "Cantarell", sans-serif;
+  font-size: 16px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+article#document {
+  max-width: var(--content-max);
+  margin: 0 auto;
+  padding: 36px var(--pad-x) 76px var(--pad-x);
+  overflow-wrap: break-word;
+}
+.md-block > :first-child { margin-top: 0; }
+
+h1, h2, h3, h4, h5, h6 {
+  font-weight: 650;
+  line-height: 1.25;
+  margin: 0 0 12px 0;
+  text-wrap: balance;
+}
+.md-block + .md-block h1 { margin-top: 28px; }
+.md-block + .md-block h2 { margin-top: 26px; }
+.md-block + .md-block h3 { margin-top: 22px; }
+.md-block + .md-block h4,
+.md-block + .md-block h5,
+.md-block + .md-block h6 { margin-top: 18px; }
+
+h1 { font-size: 2em; padding-bottom: 0.28em; border-bottom: 1px solid $BORDER$; }
+h2 { font-size: 1.5em; padding-bottom: 0.24em; border-bottom: 1px solid $BORDER$; }
+h3 { font-size: 1.25em; }
+h4 { font-size: 1.08em; }
+h5 { font-size: 0.96em; }
+h6 { font-size: 0.88em; color: $MUTED$; }
+
+@keyframes flashHeading {
+  0%   { background-color: $FLASH$; border-radius: 4px; }
+  100% { background-color: transparent; }
+}
+.heading-flash {
+  animation: flashHeading 1.2s ease-out;
+}
+
+p { margin: 0 0 14px 0; }
+a { color: $LINK$; text-decoration: none; text-underline-offset: 2px; }
+a:hover { text-decoration: underline; }
+strong { font-weight: 650; }
+hr { border: 0; height: 1px; background: $BORDER$; margin: 28px 0; }
+
+blockquote {
+  margin: 16px 0;
+  padding: 2px 0 2px 16px;
+  border-left: 4px solid $BORDER$;
+  color: $MUTED$;
+}
+blockquote > :last-child { margin-bottom: 0; }
+
+/* GFM alerts */
+.markdown-alert {
+  margin: 16px 0;
+  padding: 12px 16px;
+  border-left: 4px solid $LINK$;
+  border-radius: 0 6px 6px 0;
+  background: $SUBTLE$;
+  color: $FG$;
+}
+.markdown-alert > :last-child { margin-bottom: 0; }
+.markdown-alert-title {
+  font-weight: 650;
+  margin: 0 0 6px 0;
+  font-size: 0.95em;
+}
+.markdown-alert-note      { border-left-color: #2f81f7; }
+.markdown-alert-note .markdown-alert-title      { color: #2f81f7; }
+.markdown-alert-tip       { border-left-color: #2ea043; }
+.markdown-alert-tip .markdown-alert-title       { color: #2ea043; }
+.markdown-alert-important { border-left-color: #8957e5; }
+.markdown-alert-important .markdown-alert-title { color: #8957e5; }
+.markdown-alert-warning   { border-left-color: #d29922; }
+.markdown-alert-warning .markdown-alert-title   { color: #d29922; }
+.markdown-alert-caution   { border-left-color: #f85149; }
+.markdown-alert-caution .markdown-alert-title   { color: #f85149; }
+
+ul, ol { margin: 0 0 14px 0; padding-left: 1.75em; }
+li { margin-top: 4px; }
+li > p { margin-bottom: 8px; }
+li::marker { color: $MUTED$; }
+dl { margin: 0 0 14px 0; }
+dt { font-weight: 650; margin-top: 10px; }
+dd { margin: 4px 0 8px 1.5em; color: $MUTED$; }
+
+input[type="checkbox"] {
+  margin: 0 0.45em 0.12em 0;
+  vertical-align: middle;
+  accent-color: $LINK$;
+}
+
+code, samp {
+  font-family: "JetBrains Mono", "Fira Code", "Source Code Pro", ui-monospace, monospace;
+  font-size: 0.88em;
+  background: $SUBTLE$;
+  border: 1px solid $BORDER$;
+  border-radius: 5px;
+  padding: 0.14em 0.36em;
+}
+kbd {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  font-size: 0.82em;
+  background: $SUBTLE$;
+  border: 1px solid $BORDER$;
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: 0.12em 0.42em;
+}
+
+.code-block {
+  position: relative;
+  margin: 16px 0;
+  border: 1px solid $BORDER$;
+  border-radius: 8px;
+  background: $CODEBG$;
+  overflow: hidden;
+}
+.code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px 5px 14px;
+  border-bottom: 1px solid $BORDER$;
+  background: $SUBTLE$;
+  font-size: 0.78em;
+}
+.code-lang {
+  font-family: "JetBrains Mono", ui-monospace, monospace;
+  color: $MUTED$;
+  text-transform: lowercase;
+  user-select: none;
+}
+.copy-btn {
+  appearance: none;
+  border: 1px solid $BORDER$;
+  background: $BG$;
+  color: $MUTED$;
+  font: inherit;
+  font-size: 12px;
+  padding: 2px 9px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: opacity 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+.copy-btn:hover {
+  color: $FG$;
+  border-color: $MUTED$;
+}
+.copy-btn.copied {
+  color: #2ea043;
+  border-color: #2ea043;
+}
+.copy-btn.floating {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  opacity: 0;
+}
+.code-block:hover .copy-btn.floating {
+  opacity: 1;
+}
+.code-block pre {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  line-height: 1.5;
+  font-size: 0.9em;
+}
+pre code {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: 1em;
+  color: $FG$;
+}
+pre code span { background: none !important; }
+
+/* Scrollable tables in narrow column, unconstrained in full-width */
+.table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  margin: 18px 0;
+  border-radius: 6px;
+}
+table {
+  border-collapse: collapse;
+  width: auto;
+  min-width: 0;
+  font-size: 0.94em;
+  line-height: 1.45;
+  font-variant-numeric: tabular-nums;
+}
+body.full-width table {
+  max-width: none;
+}
+th, td {
+  border: 1px solid $BORDER$;
+  padding: 8px 13px;
+}
+th {
+  font-weight: 650;
+  background: $SUBTLE$;
+}
+tbody tr:nth-child(2n) td {
+  background: rgba(127,127,127,0.035);
+}
+tbody tr:hover td {
+  background: $ROW_HOVER$;
+}
+
+img {
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+}
+
+.math-inline {
+  font-family: "Cambria Math", "STIX Two Math", ui-monospace, monospace;
+  font-size: 0.96em;
+}
+.math-display {
+  display: block;
+  overflow-x: auto;
+  padding: 10px 14px;
+  margin: 12px 0;
+  background: $SUBTLE$;
+  border-radius: 6px;
+  font-family: "Cambria Math", "STIX Two Math", ui-monospace, monospace;
+  text-align: center;
+}
+
+sup, sub { font-size: 0.75em; line-height: 0; }
+sup { vertical-align: super; }
+sub { vertical-align: sub; }
+
+.footnotes-sep { margin-top: 36px; }
+.footnote-definition {
+  font-size: 0.92em;
+  color: $MUTED$;
+  margin-bottom: 8px;
+}
+.footnote-definition p { display: inline; margin: 0; }
+.footnote-definition sup { color: $FG$; margin-right: 6px; font-weight: 600; }
+
+@media print {
+  :root, body.full-width { --content-max: 100%; }
+  html, body { background: #ffffff !important; color: #000000 !important; }
+  article#document { padding: 0; }
+  .copy-btn { display: none !important; }
+  a { color: #000000; text-decoration: underline; }
+  pre, table, blockquote, .markdown-alert { break-inside: avoid; }
+  h1, h2, h3, h4 { break-after: avoid; }
+}
